@@ -1,0 +1,13 @@
+# U-Net wire-bond segmentation inference.
+model_dir: nnUNet_results/Dataset524_WiresCropWidthNormCV/nnUNetTrainer_150ep_optuna_best_cldice_snapshots_colorjit__nnUNetResEncUNetPlans__2d
+checkpoint: checkpoint_ep150.pth 
+tall_scale: 0.75
+wide_scale: 0.90
+tile_step_size: 0.5
+tile_batch_size: 8
+use_gaussian: true
+amp: fp16
+use_mirroring: false
+use_compile: false
+
+output_dir: outputs/plugin_inference

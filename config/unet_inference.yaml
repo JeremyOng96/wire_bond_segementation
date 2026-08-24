@@ -1,0 +1,30 @@
+# nnU-Net wire-bond segmentation inference.
+#
+# model_dir / checkpoint and the two prep scales MUST move together: the scales
+# are a property of the training set, not a tuning knob. Feeding a checkpoint the
+# wrong scale is the single most expensive mistake here -- Dataset510's weights
+# drop from 0.9288 to 0.7001 dice at wide_scale 0.5 instead of 1.0.
+model_dir: nnUNet_results/Dataset524_WiresCropWidthNormCV/nnUNetTrainer_150ep_optuna_best_cldice_snapshots_colorjit__nnUNetResEncUNetPlans__2d
+checkpoint: checkpoint_ep130.pth   # selected on held-out val clDice, not nnU-Net's checkpoint_best
+
+# Prep scales for Dataset524 (tall banks x0.75, wide banks x0.90 -> 10px wires in both).
+tall_scale: 0.75
+wide_scale: 0.90
+
+# Sliding window. step 0.5 is the reference; 1.0 saves ~0.17s/snap but costs
+# ~0.005 TEST dice. tile_batch_size above 8 measured no faster.
+tile_step_size: 0.5
+tile_batch_size: 8
+use_gaussian: true
+
+# fp16 autocast: ~35% faster, output bit-identical to fp32. bf16 is equivalent.
+amp: fp16
+
+# Mirroring TTA: +0.0026 TEST dice for ~3x the time. Off by default.
+use_mirroring: false
+
+# torch.compile: -12% per call but +63s startup. Worth it for a long-lived
+# service (break-even ~1700 images), not for one-shot runs.
+use_compile: false
+
+output_dir: outputs/plugin_inference
