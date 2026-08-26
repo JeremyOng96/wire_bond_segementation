@@ -26,6 +26,15 @@ eval = ["scikit-image>=0.22"]
 [project.scripts]
 wirebond-infer = "wirebond.inference:app"
 
+# Lifecycle hooks for an in-process host: init once, infer many times, stop to
+# hand the GPU back. Discover with
+#   importlib.metadata.entry_points(group="wirebond.plugin")
+[project.entry-points."wirebond.plugin"]
+init = "wirebond.inference:model_init"
+infer = "wirebond.inference:model_infer"
+stop = "wirebond.inference:model_stop"
+plugin = "wirebond.inference:SegmentationPluginInference"
+
 [tool.hatch.build.targets.wheel]
 packages = ["src/wirebond"]
 

@@ -1,5 +1,5 @@
 # U-Net wire-bond segmentation inference.
-model_dir: nnUNet_results/Dataset524_WiresCropWidthNormCV/nnUNetTrainer_150ep_optuna_best_cldice_snapshots_colorjit__nnUNetResEncUNetPlans__2d
+model_dir: /home/ubuntu/jeremy/unet_wirebond/checkpoint
 checkpoint: checkpoint_ep150.pth 
 tall_scale: 0.75
 wide_scale: 0.90

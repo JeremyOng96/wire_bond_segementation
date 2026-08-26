@@ -1,129 +1,154 @@
 # wirebond-segmentation
 
-Wire-bond segmentation for chip snaps: a deterministic region proposal stage that
-locates the wire banks from a Snap1/Snap2 pair, feeding an nnU-Net v2 2D model.
+Wire-bond segmentation for chip snaps. A region-proposal stage locates the four
+wire banks from a Snap1/Snap2 pair, a 2D U-Net segments each bank, and the masks
+are stitched back onto the full snap.
 
-## Install
-
-```bash
-uv sync                 # inference only
-uv sync --extra eval    # + scikit-image, for the scoring/sweep scripts
-```
-
-Requires a CUDA GPU. `torch` is pinned to the cu118 index in `pyproject.toml`.
-
-## Use
+## Run
 
 ```bash
-uv run wirebond-infer SNAP1.bmp SNAP2.bmp
+uv sync
+uv run wirebond-infer asset/0XFT0S_R1C1_Snap1.bmp asset/0XFT0S_R1C1_Snap2.bmp
 ```
 
-The model folder comes from `model_dir` in the config, overridable with
-`WIREBOND_MODEL_DIR`. Relative paths resolve against the current directory:
+Needs a CUDA GPU. `Snap1` is the RGB snap, `Snap2` the green-channel snap; both
+must be the same size.
 
-```bash
-WIREBOND_MODEL_DIR=/abs/path/to/checkpoint uv run wirebond-infer SNAP1.bmp SNAP2.bmp
+The weights come from `model_dir` in the config, which points at `checkpoint/`:
+
+```
+checkpoint/
+├── dataset.json
+├── plans.json
+└── fold_0/
+    └── checkpoint_ep150.pth
 ```
 
-A default config ships inside the package; point `--config-path` at your own
-directory (containing `unet_inference.yaml`) to override it.
+Flags: `--no-annotations` skips the JSON, `--min-area N` drops instances smaller
+than N pixels, `--config-path DIR` swaps in your own `unet_inference.yaml`.
 
-`model_dir`/`checkpoint` and the two prep scales must move together — the scales
-are a property of the training set, not a tuning knob.
+## Plugin hooks
 
-## Output annotations
+An in-process host should use the `wirebond.plugin` entry-point group instead of
+shelling out, so the weights stay resident across calls:
 
-Each run writes `<stem>_mask.png` and `<stem>_annotations.json`. Every coordinate
-in that JSON is in the **original image frame** (the full snap you passed in), not
-the chip crop or the wire-bank region the network actually saw.
+```python
+from importlib.metadata import entry_points
+
+eps = {e.name: e.load() for e in entry_points(group="wirebond.plugin")}
+
+eps["init"]()                       # load weights + warm up, ~9 s
+mask = eps["infer"](snap1, snap2)   # ~2 s per pair, call as often as you like
+eps["stop"]()                       # hand the GPU back
+```
+
+| hook | does |
+|---|---|
+| `init` | loads the weights and warms the sliding window; call again to reload |
+| `infer` | segments one pair, writes the two output files, returns the full-snap mask (`None` if no die was found); initialises itself if `init` was skipped |
+| `stop` | releases the weights and empties the CUDA cache; idempotent |
+| `plugin` | the underlying class, for hosts that want to manage lifetime themselves |
+
+`stop` takes GPU allocation from 533 MB back to ~0.5 MB. The plugin stays
+reusable afterwards — the next `infer` reloads in place — so only stop when you
+are done for a while, since reloading costs the full ~9 s.
+
+## Hyperparameters
+
+`src/wirebond/config/unet_inference.yaml`:
+
+| key | shipped | meaning |
+|---|---|---|
+| `model_dir` | `checkpoint/` (absolute) | folder holding the weights |
+| `checkpoint` | `checkpoint_ep150.pth` | file inside `fold_0/` |
+| `tall_scale` | `0.75` | prep scale applied to portrait (tall) banks |
+| `wide_scale` | `0.90` | prep scale applied to landscape (wide) banks |
+| `tile_step_size` | `0.5` | sliding-window stride, as a fraction of patch size |
+| `tile_batch_size` | `8` | tiles per forward pass; above 8 measured no faster |
+| `use_gaussian` | `true` | Gaussian weighting when blending overlapping tiles |
+| `amp` | `fp16` | `fp16`, `bf16`, or null for exact fp32 |
+| `use_mirroring` | `false` | mirror TTA; ~3x slower for +0.003 dice |
+| `use_compile` | `false` | `torch.compile`; -12% per call, +63 s startup |
+| `output_dir` | `outputs/plugin_inference` | resolved against the current directory |
+
+Two constraints worth knowing:
+
+**`checkpoint` and the two prep scales must move together.** The scales normalise
+wire width to ~10 px in both bank orientations and are a property of the training
+set, not a tuning knob. A checkpoint fed the wrong scale degrades badly.
+
+**`amp: fp16` is not bit-reproducible.** Repeat runs on the same input agree to an
+IoU of ~0.99995 (a few dozen pixels in 1.2 M). Use `amp: null` if you need exact
+repeatability.
+
+## Output
+
+Two files per snap, into `output_dir`:
+
+```
+<stem>_mask.png            full-snap binary mask, 0 or 255
+<stem>_annotations.json    RLE + boxes
+```
+
+Every coordinate is in the **original image frame** — the full snap you passed in,
+not the chip crop or the wire-bank region the network saw.
 
 ```jsonc
 {
+  "image": "asset/0XFT0S_R1C1_Snap1.bmp",
   "image_size": {"width": 9344, "height": 7000},
   "coordinate_frame": "original_image",
-  "bbox_format": "xyxy_max_exclusive",       // mask[y0:y1, x0:x1]
+  "bbox_format": "xyxy_max_exclusive",        // slices as mask[y0:y1, x0:x1]
   "rle_format":  "coco_uncompressed_column_major",
-  "area": 1202339,
-  "bbox_xyxy": [2468, 2187, 6850, 4729],     // tight box over ALL wire pixels
+
+  "area": 1261214,                            // total wire pixels
+  "bbox_xyxy": [2448, 2198, 6833, 4744],      // tight box over ALL wire pixels
   "segmentation": {"size": [7000, 9344], "counts": [...]},
-  "instances": [                              // one per wire (connected component)
-    {"id": 1, "bbox_xyxy": [3852, 4134, 3867, 4718], "area": 7058,
-     "centroid_xy": [3858.46, 4410.83], "segmentation": {"size": [...], "counts": [...]}}
+
+  "instances": [                              // one per wire, largest area first
+    {"id": 37, "bbox_xyxy": [5466, 2209, 5556, 2797], "area": 7477,
+     "centroid_xy": [5511.27, 2506.39],
+     "segmentation": {"size": [7000, 9344], "counts": [...]}}
   ],
-  "num_instances": 247,
-  "chip_bbox_xyxy": [2438, 2147, 6879, 4787], // die crop, original frame
-  "regions": [{"name": "left", "bbox_xyxy": [2438, 3021, 2813, 3902]}]
+  "num_instances": 244,
+
+  "chip_bbox_xyxy": [2419, 2153, 6865, 4797], // die crop, original frame
+  "regions": [
+    {"name": "left",  "bbox_xyxy": [2419, 3034, 2801, 3909]},
+    {"name": "right", "bbox_xyxy": [6486, 3034, 6865, 3909]},
+    {"name": "up",    "bbox_xyxy": [2701, 2153, 6586, 2856]},
+    {"name": "down",  "bbox_xyxy": [2701, 4088, 6586, 4771]}
+  ]
 }
 ```
 
-RLE is COCO-compatible *uncompressed* RLE — run lengths over a **column-major**
-(Fortran-order) flattening, alternating background-first. It loads directly with
-`pycocotools`, no conversion:
+One instance per wire (connected component). They partition the mask exactly:
+instance areas sum to `area`, and their union is the whole mask.
+
+Boxes are **max-exclusive** xyxy, so `x1 - x0` is the width and the box slices
+directly.
+
+`segmentation` is COCO-compatible *uncompressed* RLE: run lengths over a
+**column-major** (Fortran-order) flattening, alternating background-first, so a
+mask whose first pixel is foreground starts with a `0`. Instance RLEs are
+full-image sized, per COCO convention. To decode:
 
 ```python
 from pycocotools import mask as maskUtils
-rle = maskUtils.frPyObjects(rec["segmentation"], *rec["segmentation"]["size"])
-binary = maskUtils.decode(rle)
+binary = maskUtils.decode(maskUtils.frPyObjects(rec["segmentation"], 7000, 9344))
 ```
 
-Or without that dependency:
+## Speed
 
-```python
-from wirebond.annotations import rle_decode, annotate
-binary = rle_decode(rec["segmentation"])      # exact round-trip
-```
+L40S, 9344x7000 snaps, shipped config:
 
-Boxes use **max-exclusive** xyxy, so `x1 - x0` is the width and the box slices
-directly. Instance RLEs are full-image sized (COCO convention); a thin wire costs
-only a couple of runs per column, so the whole file stays comparable in size to
-the mask PNG.
+| stage | time |
+|---|---|
+| startup: load weights + warm up | ~9 s, once per process |
+| region proposal (decode 2 snaps) | 0.6 s |
+| **GPU segmentation, all 4 banks** | **0.6 s** |
+| annotations + RLE | 0.4 s |
+| **per snap, startup amortised** | **~2 s** |
 
-Flags: `--no-annotations` skips the JSON, `--min-area N` drops instances below N
-pixels (the whole-mask `segmentation`/`bbox_xyxy` are never filtered).
-
-## Library
-
-```python
-from wirebond.inference import SegmentationPluginInference
-
-plugin = SegmentationPluginInference()   # packaged config
-plugin.model_init()
-mask = plugin.run("SNAP1.bmp", "SNAP2.bmp")   # returns the full-snap mask array
-rec = plugin.last_annotations                  # RLE + xyxy, original-image coords
-```
-
-`run()` still returns the mask array; annotations come back via
-`last_annotations`, or compute them for any full-frame mask yourself:
-
-```python
-from wirebond.annotations import annotate, rle_encode, bbox_xyxy
-rec = annotate(mask, image="SNAP1.bmp", min_area=20)
-```
-
-## Performance
-
-Measured on an L40S, 9344x7000 snaps, `amp: fp16` / `use_mirroring: false`:
-
-| stage | time | notes |
-|---|---|---|
-| startup (imports + 1.1GB checkpoint + warmup) | ~9s | once per process |
-| region proposal | 0.6s | dominated by reading 2x196MB BMP |
-| **GPU segmentation (all 4 wire banks)** | **0.6s** | ~0.16s per bank |
-| annotate + RLE (246 instances) | 0.4s | |
-| **per snap, startup amortised** | **~2s** | ~0.45 snaps/s |
-
-One-shot `wirebond-infer` on a single pair is ~15s wall, because it pays the ~9s
-startup and CUDA teardown for one snap. Batch through the library (construct once,
-call `run()` per pair) to get the ~2s figure — that is what `run_all_inference.py`
-does.
-
-Startup is not worth optimising away; the checkpoint load dominates it. If you
-need to cut the per-snap cost further, the BMP read is now co-dominant with the
-network, so decoding the snaps once and reusing them beats any inference tuning.
-
-## Evaluation scripts
-
-Repo-root scripts, not part of the wheel; they need the `eval` extra:
-
-- `run_all_inference.py` — batch over every Snap1/Snap2 pair plus TEST
-- `sweep_checkpoints.py` — score every checkpoint on the fold-0 val snaps
+A single `wirebond-infer` call is ~15 s wall, because one snap pays the whole
+startup. Keep the process alive across snaps to get the ~2 s figure.

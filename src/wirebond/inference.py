@@ -1,3 +1,4 @@
+import gc
 import json
 import os
 
@@ -41,7 +42,13 @@ class SegmentationPluginInference:
         return Path(os.environ.get("WIREBOND_MODEL_DIR", self.config.model_dir)).expanduser()
 
     def model_init(self) -> None:
-        """Load the predictor and warm the sliding window (first call is 2-8s otherwise)."""
+        """Load the predictor and warm the sliding window (first call is 2-8s otherwise).
+
+        Safe to call again to reload: the previous predictor is released first, so
+        two copies of the weights are never resident at once.
+        """
+        if self.predictor is not None:
+            self.model_stop()
         self.predictor = make_predictor(
             self.model_dir,
             self.config.checkpoint,
@@ -56,6 +63,25 @@ class SegmentationPluginInference:
                 [Image.new("RGB", size, (128, 128, 128))], [(0, 0, *size)], size
             )
         torch.cuda.synchronize()
+
+    def model_stop(self) -> None:
+        """Release the predictor and its GPU memory. The plugin stays reusable.
+
+        :meth:`run` lazy-initialises, so a stopped plugin restarts itself on the
+        next call -- that reloads 1.1GB, so only stop when you are done for a
+        while. Idempotent: stopping an already-stopped plugin is a no-op.
+        """
+        if self.predictor is None:
+            return
+        self.predictor = None
+        # The predictor holds the network, which holds the CUDA tensors. Collect
+        # before emptying the cache, or the freed blocks are still referenced and
+        # empty_cache() returns them to the pool instead of to the driver.
+        gc.collect()
+        if torch.cuda.is_available():
+            torch.cuda.synchronize()
+            torch.cuda.empty_cache()
+        logger.info("model stopped; GPU memory released")
 
     def _infer(self, crops, boxes_xyxy, canvas_size) -> np.ndarray:
         return infer_precrop_aspect_fit_gpu(
@@ -155,6 +181,49 @@ class SegmentationPluginInference:
                 for name, ((rx, ry, rw, rh), _crop) in proposal.regions.items()
             ]
         return record
+
+
+# --------------------------------------------------------------- plugin hooks
+#
+# The three callables below are what a host loads from the "wirebond.plugin"
+# entry-point group. They wrap one module-level plugin so the weights stay
+# resident between init and stop -- which is the whole reason the two exist.
+# Import SegmentationPluginInference directly if you want to manage the
+# lifetime yourself (e.g. two models side by side).
+
+_PLUGIN: SegmentationPluginInference | None = None
+
+
+def model_init(config_path: Path | None = None) -> SegmentationPluginInference:
+    """Construct (once) and load the shared plugin. Returns it for direct use."""
+    global _PLUGIN
+    if _PLUGIN is None:
+        _PLUGIN = SegmentationPluginInference(config_path)
+    _PLUGIN.model_init()
+    return _PLUGIN
+
+
+def model_infer(
+    image: Path,
+    image_green: Path,
+    write_annotations: bool = True,
+    min_area: int = 0,
+) -> np.ndarray | None:
+    """Segment one snap pair, initialising the shared plugin if needed.
+
+    Returns the full-snap mask, or None if region proposal found no die.
+    """
+    if _PLUGIN is None or _PLUGIN.predictor is None:
+        model_init()
+    return _PLUGIN.run(
+        image, image_green, write_annotations=write_annotations, min_area=min_area
+    )
+
+
+def model_stop() -> None:
+    """Release the shared plugin's GPU memory. The next init/infer reloads it."""
+    if _PLUGIN is not None:
+        _PLUGIN.model_stop()
 
 
 app = typer.Typer(add_completion=False)
