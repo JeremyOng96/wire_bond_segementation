@@ -8,7 +8,7 @@ are stitched back onto the full snap.
 
 ```bash
 uv sync
-uv run wirebond-infer asset/0XFT0S_R1C1_Snap1.bmp asset/0XFT0S_R1C1_Snap2.bmp
+uv run wirebond-infer asset/0XFT0S_R1C1_Snap1.png asset/0XFT0S_R1C1_Snap2.png
 ```
 
 Needs a CUDA GPU. `Snap1` is the RGB snap, `Snap2` the green-channel snap; both
@@ -95,7 +95,7 @@ not the chip crop or the wire-bank region the network saw.
 
 ```jsonc
 {
-  "image": "asset/0XFT0S_R1C1_Snap1.bmp",
+  "image": "asset/0XFT0S_R1C1_Snap1.png",
   "image_size": {"width": 9344, "height": 7000},
   "coordinate_frame": "original_image",
   "bbox_format": "xyxy_max_exclusive",        // slices as mask[y0:y1, x0:x1]

@@ -23,3 +23,7 @@ __pycache__/
 *_raw/
 *_preprocessed/
 *_results/
+
+# Sample snaps: the uncompressed BMPs exceed GitHub's 100MB per-file limit.
+# The lossless PNGs in asset/ are the committed copies.
+asset/*.bmp
