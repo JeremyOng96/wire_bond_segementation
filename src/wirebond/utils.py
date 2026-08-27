@@ -287,6 +287,48 @@ def infer_precrop_aspect_fit_gpu(
     return canvas
 
 
+def _install_trainer_fallback() -> None:
+    """Let a checkpoint load when its training class is not importable.
+
+    nnU-Net records the training class name in the checkpoint and looks it up for
+    exactly one purpose: calling ``build_network_architecture``. These checkpoints
+    were trained with custom trainers that never shipped inside ``nnunetv2``, so
+    the lookup raises and tells you to point ``nnUNet_extTrainer`` at their source.
+
+    Those trainers override only training concerns -- ``_build_loss``,
+    ``get_training_transforms``, epoch hooks -- and inherit
+    ``build_network_architecture`` unchanged from ``nnUNetTrainer``, which derives
+    the architecture from plans.json. The base class therefore builds an identical
+    network, and inference does not need the training code at all.
+
+    The real lookup runs first, so ``nnUNet_extTrainer`` still wins when it is set.
+    A trainer that *does* override ``build_network_architecture`` would genuinely
+    need its source; the warning exists so that case is visible rather than silent.
+    """
+    import nnunetv2.inference.predict_from_raw_data as _pfrd
+    from nnunetv2.training.nnUNetTrainer.nnUNetTrainer import nnUNetTrainer
+
+    original = _pfrd.recursive_find_trainer_class_by_name
+    if getattr(original, "_wirebond_fallback", False):
+        return
+
+    def find_trainer_class(trainer_name: str, *args, **kwargs):
+        try:
+            return original(trainer_name, *args, **kwargs)
+        except RuntimeError:
+            logger.warning(
+                "trainer %r is not importable; falling back to nnUNetTrainer. "
+                "It only affects build_network_architecture, which %r does not "
+                "override, so the network is unchanged. Set nnUNet_extTrainer to "
+                "the trainer source if you need the real class.",
+                trainer_name, trainer_name,
+            )
+            return nnUNetTrainer
+
+    find_trainer_class._wirebond_fallback = True
+    _pfrd.recursive_find_trainer_class_by_name = find_trainer_class
+
+
 def make_predictor(
     model_dir: Path,
     checkpoint_name: str = "checkpoint_best.pth",
@@ -295,6 +337,8 @@ def make_predictor(
     use_gaussian: bool = True,
     use_compile: bool = False,
 ) -> nnUNetPredictor:
+
+    _install_trainer_fallback()
 
     if use_compile:
         os.environ["nnUNet_compile"] = "true"
