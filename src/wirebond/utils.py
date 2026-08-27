@@ -315,13 +315,20 @@ def _install_trainer_fallback() -> None:
     def find_trainer_class(trainer_name: str, *args, **kwargs):
         try:
             return original(trainer_name, *args, **kwargs)
-        except RuntimeError:
+        except Exception as exc:
+            # Broad on purpose: the lookup imports EVERY module under
+            # nnunetv2/training/nnUNetTrainer to scan for the class, so an
+            # unrelated sibling can abort it. primus_trainers.py, for one, pulls
+            # in timm -> torchvision, which raises if torchvision's build does
+            # not match torch. Log the real exception so an environment fault is
+            # diagnosable rather than silently reported as a missing trainer.
             logger.warning(
-                "trainer %r is not importable; falling back to nnUNetTrainer. "
-                "It only affects build_network_architecture, which %r does not "
-                "override, so the network is unchanged. Set nnUNet_extTrainer to "
-                "the trainer source if you need the real class.",
-                trainer_name, trainer_name,
+                "trainer lookup for %r failed (%s: %s); falling back to "
+                "nnUNetTrainer. The trainer only affects "
+                "build_network_architecture, which the checkpoint's trainer does "
+                "not override, so the network is unchanged. Set nnUNet_extTrainer "
+                "to the trainer source if you need the real class.",
+                trainer_name, type(exc).__name__, exc,
             )
             return nnUNetTrainer
 

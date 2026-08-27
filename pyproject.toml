@@ -12,6 +12,11 @@ authors = [{ name = "Jeremy Ong" }]
 dependencies = [
     "nnunetv2==2.8.1",
     "torch>=2.2.0",
+    # Pulled in transitively by nnU-Net; declared here so the cu118 index pin
+    # below applies to it. Against a cu118 torch, a default-PyPI build fails to
+    # load its C extension ("operator torchvision::nms does not exist"), which
+    # breaks nnU-Net's trainer-class lookup.
+    "torchvision",
     "opencv-python-headless>=4.9",
     "pillow>=10",
     "numpy>=2.0",
@@ -50,3 +55,4 @@ explicit = true
 
 [tool.uv.sources]
 torch = { index = "pytorch-cu118" }
+torchvision = { index = "pytorch-cu118" }
