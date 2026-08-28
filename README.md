@@ -14,14 +14,14 @@ uv run wirebond-infer asset/0XFT0S_R1C1_Snap1.png asset/0XFT0S_R1C1_Snap2.png
 Needs a CUDA GPU. `Snap1` is the RGB snap, `Snap2` the green-channel snap; both
 must be the same size.
 
-The weights come from `model_dir` in the config, which points at `checkpoint/`:
+The weights come from `model_dir` in the config, which points at `checkpoint_525/`:
 
 ```
-checkpoint/
+checkpoint_525/
 ├── dataset.json
 ├── plans.json
 └── fold_0/
-    └── checkpoint_ep150.pth
+    └── checkpoint_final.pth
 ```
 
 Flags: `--no-annotations` skips the JSON, `--min-area N` drops instances smaller
@@ -59,8 +59,8 @@ are done for a while, since reloading costs the full ~9 s.
 
 | key | shipped | meaning |
 |---|---|---|
-| `model_dir` | `checkpoint/` (absolute) | folder holding the weights |
-| `checkpoint` | `checkpoint_ep150.pth` | file inside `fold_0/` |
+| `model_dir` | `checkpoint_525/` (absolute) | folder holding the weights |
+| `checkpoint` | `checkpoint_final.pth` | file inside `fold_0/` |
 | `tall_scale` | `0.75` | prep scale applied to portrait (tall) banks |
 | `wide_scale` | `0.90` | prep scale applied to landscape (wide) banks |
 | `tile_step_size` | `0.5` | sliding-window stride, as a fraction of patch size |
@@ -140,15 +140,18 @@ binary = maskUtils.decode(maskUtils.frPyObjects(rec["segmentation"], 7000, 9344)
 
 ## Speed
 
-L40S, 9344x7000 snaps, shipped config:
+L40S, 9344x7000 snaps, shipped config, measured over 20 snaps:
 
 | stage | time |
 |---|---|
-| startup: load weights + warm up | ~9 s, once per process |
-| region proposal (decode 2 snaps) | 0.6 s |
-| **GPU segmentation, all 4 banks** | **0.6 s** |
-| annotations + RLE | 0.4 s |
-| **per snap, startup amortised** | **~2 s** |
+| startup: load weights + warm up | ~18 s, once per process |
+| **per snap, mean** | **4.3 s** |
+| per snap, median | 3.7 s |
+| per snap, range | 3.3 - 9.6 s |
+| throughput | 0.23 snaps/s |
 
-A single `wirebond-infer` call is ~15 s wall, because one snap pays the whole
-startup. Keep the process alive across snaps to get the ~2 s figure.
+The first snap in a process runs ~2.5x the median (cuDNN autotuning on the first
+real call, after the synthetic warmup); it amortises immediately.
+
+A single `wirebond-infer` call pays the whole ~18 s startup for one snap, so keep
+the process alive across snaps -- see the plugin hooks above.

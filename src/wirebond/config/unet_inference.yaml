@@ -1,6 +1,6 @@
 # U-Net wire-bond segmentation inference.
-model_dir: /home/ubuntu/jeremy/unet_wirebond/checkpoint
-checkpoint: checkpoint_ep150.pth 
+model_dir: /home/ubuntu/jeremy/unet_wirebond/checkpoint_525
+checkpoint: checkpoint_final.pth
 tall_scale: 0.75
 wide_scale: 0.90
 tile_step_size: 0.5

@@ -25,11 +25,21 @@ _AMP_DTYPES = {"fp16": torch.float16, "bf16": torch.bfloat16}
 
 # ----------------------------------------------------------- image helpers
 
-def otsu_mask(image_bgr: np.ndarray, close_kernel: int) -> np.ndarray:
-    """Grayscale -> blur -> Otsu threshold -> morphological close."""
+def otsu_mask(image_bgr: np.ndarray, close_kernel: int,
+              threshold_offset: int = 0) -> np.ndarray:
+    """Grayscale -> blur -> Otsu threshold -> morphological close.
+
+    ``threshold_offset`` re-thresholds at Otsu's value plus the offset. The
+    wirebond_detection2 emitter detector uses +15, which tightens the mask around
+    the bright emitter and stops it bleeding into the surrounding die.
+    """
     gray = cv2.cvtColor(image_bgr, cv2.COLOR_BGR2GRAY)
     blurred = cv2.GaussianBlur(gray, (5, 5), 0)
-    _, thresh = cv2.threshold(blurred, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+    otsu_value, thresh = cv2.threshold(
+        blurred, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+    if threshold_offset:
+        _, thresh = cv2.threshold(
+            blurred, otsu_value + threshold_offset, 255, cv2.THRESH_BINARY)
     kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (close_kernel, close_kernel))
     return cv2.morphologyEx(thresh, cv2.MORPH_CLOSE, kernel)
 

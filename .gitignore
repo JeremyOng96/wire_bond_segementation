@@ -16,7 +16,7 @@ __pycache__/
 # Data, checkpoints and run artifacts. Far too large for git -- the 1.1GB
 # nnU-Net checkpoints and the 4GB snap archives live outside the repo; point
 # WIREBOND_MODEL_DIR at the trained-model folder (see README).
-/checkpoint/
+/checkpoint*/
 /dataset/
 /logs/
 /outputs/
