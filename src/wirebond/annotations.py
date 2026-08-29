@@ -126,11 +126,123 @@ def bbox_xyxy(mask: np.ndarray) -> list[int] | None:
     return [int(cols[0]), int(rows[0]), int(cols[-1]) + 1, int(rows[-1]) + 1]
 
 
+def _split_merged_labels(
+    labels: np.ndarray,
+    stats: np.ndarray,
+    count: int,
+    merge_factor: float = 1.8,
+    min_piece_frac: float = 0.45,
+    max_piece_frac: float = 2.0,
+) -> tuple[np.ndarray, int, int]:
+    """Split components that are several wires fused together.
+
+    Wires converge near the bond pads, and where two or three run close enough the
+    mask joins them into one blob -- so they are counted once instead of three.
+    On one snap this undercounted by 8 wires out of ~246.
+
+    The neck where two wires touch is thinner than either wire, so it shows up as
+    a local minimum in the distance transform; seeding above a fraction of the
+    component's own maximum distance therefore lands one seed per wire, and
+    watershed grows them back to the original boundary. Several seed fractions are
+    tried and the one whose pieces most look like single wires is kept, judged
+    against the median component area.
+
+    Pieces below ``min_piece_frac`` of the median are slivers, not wires -- an
+    over-split rather than a real separation -- and are absorbed into whichever
+    neighbour they share the most boundary with.
+
+    Returns (labels, new_count, merges_split). Pixel membership is unchanged;
+    only the labelling is.
+    """
+    import cv2
+    from skimage.segmentation import watershed
+
+    real = [i for i in range(1, count) if stats[i, cv2.CC_STAT_AREA] > 300]
+    if len(real) < 3:
+        return labels, count, 0
+    median_area = float(np.median([stats[i, cv2.CC_STAT_AREA] for i in real]))
+
+    out = labels.copy()
+    next_label = count
+    merges = 0
+
+    for i in real:
+        if stats[i, cv2.CC_STAT_AREA] < merge_factor * median_area:
+            continue
+        x, y, w, h = (stats[i, cv2.CC_STAT_LEFT], stats[i, cv2.CC_STAT_TOP],
+                      stats[i, cv2.CC_STAT_WIDTH], stats[i, cv2.CC_STAT_HEIGHT])
+        window = labels[y:y + h, x:x + w]
+        comp = window == i
+        dist = cv2.distanceTransform(comp.astype(np.uint8), cv2.DIST_L2, 5)
+
+        best_score, best_ws = -1.0, None
+        for frac in np.arange(0.30, 0.85, 0.05):
+            seeds = (dist > frac * dist.max()).astype(np.uint8)
+            n_seeds, markers = cv2.connectedComponents(seeds)
+            if n_seeds - 1 < 2:
+                continue
+            ws = watershed(-dist, markers, mask=comp)
+            sizes = np.array([int((ws == k).sum()) for k in range(1, ws.max() + 1)])
+            sizes = sizes[sizes > 0]
+            plausible = int(((sizes > min_piece_frac * median_area)
+                             & (sizes < max_piece_frac * median_area)).sum())
+            score = plausible - 0.5 * abs(len(sizes) - plausible)
+            if score > best_score:
+                best_score, best_ws = score, ws
+        if best_ws is None:
+            continue
+
+        ws = _absorb_slivers(best_ws, min_piece_frac * median_area)
+        pieces = [k for k in range(1, ws.max() + 1) if (ws == k).any()]
+        if len(pieces) < 2:
+            continue
+
+        # first piece keeps the original id; the rest become new labels
+        for j, k in enumerate(pieces):
+            target = i if j == 0 else next_label
+            if j:
+                next_label += 1
+            out[y:y + h, x:x + w][ws == k] = target
+        merges += 1
+
+    return out, next_label, merges
+
+
+def _absorb_slivers(ws: np.ndarray, min_area: float) -> np.ndarray:
+    """Merge pieces smaller than ``min_area`` into their largest-contact neighbour.
+
+    An over-split leaves a fragment that is not a wire (one appeared at 801 px
+    against a ~4900 px wire). Absorbing it is safer than dropping it: the pixels
+    belong to some wire, just not to a new one.
+    """
+    import cv2
+
+    ws = ws.copy()
+    while True:
+        sizes = {k: int((ws == k).sum()) for k in range(1, ws.max() + 1)}
+        sizes = {k: v for k, v in sizes.items() if v > 0}
+        if len(sizes) < 2:
+            return ws
+        small = [k for k, v in sizes.items() if v < min_area]
+        if not small:
+            return ws
+        k = min(small, key=lambda z: sizes[z])
+        piece = ws == k
+        grown = cv2.dilate(piece.astype(np.uint8), np.ones((3, 3), np.uint8)).astype(bool)
+        ring = grown & ~piece & (ws > 0)
+        if not ring.any():
+            ws[piece] = 0          # isolated sliver: drop it back to background
+            continue
+        neighbours, counts = np.unique(ws[ring], return_counts=True)
+        ws[piece] = int(neighbours[np.argmax(counts)])
+
+
 def instance_annotations(
     mask: np.ndarray,
     min_area: int = 0,
     connectivity: int = 8,
     with_rle: bool = True,
+    split_merged: bool = False,
 ) -> list[dict]:
     """One entry per connected component (i.e. per wire), largest area first.
 
@@ -145,6 +257,20 @@ def instance_annotations(
     count, labels, stats, centroids = cv2.connectedComponentsWithStats(
         binary, connectivity=connectivity
     )
+    if split_merged:
+        labels, count, merges = _split_merged_labels(labels, stats, count)
+        if merges:
+            # stats/centroids are stale once labels change; recompute from the
+            # relabelled image rather than trusting the originals
+            stats = np.zeros((count, 5), dtype=np.int32)
+            centroids = np.zeros((count, 2), dtype=np.float64)
+            for k in range(1, count):
+                ys, xs = np.nonzero(labels == k)
+                if xs.size == 0:
+                    continue
+                stats[k] = (xs.min(), ys.min(), xs.max() - xs.min() + 1,
+                            ys.max() - ys.min() + 1, xs.size)
+                centroids[k] = (xs.mean(), ys.mean())
 
     out = []
     for label in range(1, count):  # 0 is background
@@ -174,6 +300,7 @@ def annotate(
     min_area: int = 0,
     instances: bool = True,
     instance_rle: bool = True,
+    split_merged: bool = False,
 ) -> dict:
     """Full annotation record for a full-frame mask, in original-image coordinates.
 
@@ -194,7 +321,9 @@ def annotate(
     }
     if instances:
         record["instances"] = instance_annotations(
-            binary, min_area=min_area, with_rle=instance_rle
+            binary, min_area=min_area, with_rle=instance_rle,
+            split_merged=split_merged,
         )
+        record["split_merged"] = bool(split_merged)
         record["num_instances"] = len(record["instances"])
     return record

@@ -2458,15 +2458,11 @@ dependencies = [
     { name = "numpy", version = "2.5.2", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.12'" },
     { name = "opencv-python-headless" },
     { name = "pillow" },
+    { name = "scikit-image", version = "0.25.2", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.11'" },
+    { name = "scikit-image", version = "0.26.0", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.11'" },
     { name = "torch" },
     { name = "torchvision" },
     { name = "typer" },
-]
-
-[package.optional-dependencies]
-eval = [
-    { name = "scikit-image", version = "0.25.2", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.11'" },
-    { name = "scikit-image", version = "0.26.0", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.11'" },
 ]
 
 [package.metadata]
@@ -2476,12 +2472,11 @@ requires-dist = [
     { name = "numpy", specifier = ">=2.0" },
     { name = "opencv-python-headless", specifier = ">=4.9" },
     { name = "pillow", specifier = ">=10" },
-    { name = "scikit-image", marker = "extra == 'eval'", specifier = ">=0.22" },
+    { name = "scikit-image", specifier = ">=0.22" },
     { name = "torch", specifier = ">=2.2.0", index = "https://download.pytorch.org/whl/cu118" },
     { name = "torchvision", index = "https://download.pytorch.org/whl/cu118" },
     { name = "typer", specifier = ">=0.12" },
 ]
-provides-extras = ["eval"]
 
 [[package]]
 name = "yacs"

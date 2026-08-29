@@ -67,6 +67,8 @@ are done for a while, since reloading costs the full ~9 s.
 | `tile_batch_size` | `8` | tiles per forward pass; above 8 measured no faster |
 | `use_gaussian` | `true` | Gaussian weighting when blending overlapping tiles |
 | `amp` | `fp16` | `fp16`, `bf16`, or null for exact fp32 |
+| `prob_threshold` | `0.85` | cut on wire probability instead of argmax; raise to thin the mask, `null` for nnU-Net's `p>0.5` |
+| `split_merged` | `false` | watershed-split fused wires; unnecessary at `prob_threshold: 0.85` and costs ~20 s/snap |
 | `use_mirroring` | `false` | mirror TTA; ~3x slower for +0.003 dice |
 | `use_compile` | `false` | `torch.compile`; -12% per call, +63 s startup |
 | `output_dir` | `outputs/plugin_inference` | resolved against the current directory |
@@ -80,6 +82,32 @@ set, not a tuning knob. A checkpoint fed the wrong scale degrades badly.
 **`amp: fp16` is not bit-reproducible.** Repeat runs on the same input agree to an
 IoU of ~0.99995 (a few dozen pixels in 1.2 M). Use `amp: null` if you need exact
 repeatability.
+
+### Mask thickness
+
+`prob_threshold` is the knob for how fat the mask reads. nnU-Net's default is an
+argmax, i.e. `p > 0.5`, which puts the boundary where the network is merely
+undecided. Wire probability falls off across the wire's width, so raising the cut
+shaves that boundary inward.
+
+Swept over 7 snaps on a single set of logits, so every row is the same inference:
+
+| cut | pixels | mean width | skeleton | instances |
+|---|---|---|---|---|
+| 0.50 | 100.0% | 13.8 px | 100.0% | 229 |
+| 0.70 | 94.7% | 13.1 px | 99.8% | 234 |
+| **0.85** | **89.7%** | **12.5 px** | **99.6%** | **235** |
+| 0.95 | 83.0% | 11.7 px | 99.4% | 240 |
+
+Skeleton length is the column that matters: it stays flat while a tenth of the
+pixels come off, which is what distinguishes thinning from erosion. (A 5x5
+erosion removes 31% of the pixels and destroys 2.3k skeleton pixels -- it eats
+wire tips, because it cannot tell an edge from an end.)
+
+Instance count rises with the cut because the merges in a `p>0.5` mask are not
+wires in contact -- they are the fat boundary bridging the gap between
+neighbours. At 0.85 they come apart on their own and the counts land on the true
+244, which is why `split_merged` is off.
 
 ## Output
 

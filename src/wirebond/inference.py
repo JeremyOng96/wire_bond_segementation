@@ -13,7 +13,8 @@ from pathlib import Path
 from wirebond import DEFAULT_CONFIG_DIR
 from wirebond.annotations import annotate
 from wirebond.region_proposal import Proposal, RegionProposal
-from wirebond.utils import infer_precrop_aspect_fit_gpu, make_predictor
+from wirebond.utils import (
+    infer_precrop_aspect_fit_gpu, make_predictor, wants_second_snap)
 
 logger = logging.getLogger(__name__)
 
@@ -59,8 +60,10 @@ class SegmentationPluginInference:
         )
         patch = tuple(self.predictor.configuration_manager.patch_size)
         for size in ((patch[1] // 2, patch[0] * 2), (patch[1] * 3, patch[0])):
+            blank = Image.new("RGB", size, (128, 128, 128))
             self._infer(
-                [Image.new("RGB", size, (128, 128, 128))], [(0, 0, *size)], size
+                [blank], [(0, 0, *size)], size,
+                green_crops=[blank] if wants_second_snap(self.predictor) else None,
             )
         torch.cuda.synchronize()
 
@@ -83,33 +86,43 @@ class SegmentationPluginInference:
             torch.cuda.empty_cache()
         logger.info("model stopped; GPU memory released")
 
-    def _infer(self, crops, boxes_xyxy, canvas_size) -> np.ndarray:
+    def _infer(self, crops, boxes_xyxy, canvas_size, green_crops=None) -> np.ndarray:
         return infer_precrop_aspect_fit_gpu(
             crops,
             boxes_xyxy,
             canvas_size,
             self.predictor,
+            green_precrops=green_crops,
             tall_scale=self.config.tall_scale,
             wide_scale=self.config.wide_scale,
             tile_batch_size=self.config.tile_batch_size,
             use_gaussian=self.config.use_gaussian,
             amp=self.config.amp,
+            # None -> nnU-Net's argmax (p > 0.5). Raise it to thin the mask.
+            prob_threshold=self.config.get("prob_threshold", None),
         )
 
     def segment(self, proposal: Proposal) -> np.ndarray:
         """Segment the proposed wire banks; returns a mask in the CHIP frame."""
-        crops, boxes = [], []
+        # Checkpoints trained on both snaps need Snap2's pixels too; the proposal
+        # already carries the green chip crop, so the same boxes cut both views.
+        need_green = wants_second_snap(self.predictor)
+        crops, greens, boxes = [], [], []
         for name, (box, crop) in proposal.regions.items():
             if crop.size == 0:
                 logger.warning("skipping empty region %r", name)
                 continue
             x, y, bw, bh = box
             crops.append(Image.fromarray(cv2.cvtColor(crop, cv2.COLOR_BGR2RGB)))
+            if need_green:
+                gcrop = proposal.chip_green[y:y + bh, x:x + bw]
+                greens.append(Image.fromarray(cv2.cvtColor(gcrop, cv2.COLOR_BGR2RGB)))
             boxes.append((x, y, x + bw, y + bh))
         if not crops:
             raise RuntimeError("no usable wire-bank regions to segment")
         chip_h, chip_w = proposal.chip_rgb.shape[:2]
-        return self._infer(crops, boxes, (chip_w, chip_h))
+        return self._infer(crops, boxes, (chip_w, chip_h),
+                           green_crops=greens if need_green else None)
 
     def run(
         self,
@@ -166,7 +179,10 @@ class SegmentationPluginInference:
         through too, lifted out of chip-crop coordinates into the original frame.
         """
         record = annotate(
-            full_mask, image=str(image) if image is not None else None, min_area=min_area
+            full_mask, image=str(image) if image is not None else None,
+            min_area=min_area,
+            # off by default: it costs ~20 s/snap and over-splits on some masks
+            split_merged=bool(self.config.get("split_merged", False)),
         )
         if proposal is not None:
             cx, cy, cx2, cy2 = proposal.chip_bbox
