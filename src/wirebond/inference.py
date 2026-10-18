@@ -14,9 +14,10 @@ from wirebond import DEFAULT_CONFIG_DIR
 from wirebond.annotations import annotate
 from wirebond.region_proposal import Proposal, RegionProposal
 from wirebond.utils import (
-    infer_precrop_aspect_fit_gpu, make_predictor, wants_second_snap)
+    inference_precrop, make_predictor)
 
 logger = logging.getLogger(__name__)
+from torch.profiler import profile, record_function, ProfilerActivity
 
 class SegmentationPluginInference:
     """Plugin wrapper for wire-bond segmentation."""
@@ -32,7 +33,8 @@ class SegmentationPluginInference:
         self.output_dir = Path(self.config.output_dir)
         self.output_dir.mkdir(parents=True, exist_ok=True)
         self.proposal = RegionProposal(
-            output_dir=self.output_dir / "regions", save_intermediates=False
+            output_dir=self.output_dir / "regions",
+            save_intermediates=bool(self.config.get("save_regions", False)),
         )
         self.predictor = None
         self.last_annotations: dict | None = None
@@ -59,70 +61,58 @@ class SegmentationPluginInference:
             use_compile=self.config.use_compile,
         )
         patch = tuple(self.predictor.configuration_manager.patch_size)
+       
+        # model warmup
         for size in ((patch[1] // 2, patch[0] * 2), (patch[1] * 3, patch[0])):
             blank = Image.new("RGB", size, (128, 128, 128))
-            self._infer(
-                [blank], [(0, 0, *size)], size,
-                green_crops=[blank] if wants_second_snap(self.predictor) else None,
-            )
+            inference_precrop([blank], [(0, 0, *size)], size, self.predictor)
         torch.cuda.synchronize()
 
     def model_stop(self) -> None:
-        """Release the predictor and its GPU memory. The plugin stays reusable.
-
-        :meth:`run` lazy-initialises, so a stopped plugin restarts itself on the
-        next call -- that reloads 1.1GB, so only stop when you are done for a
-        while. Idempotent: stopping an already-stopped plugin is a no-op.
-        """
         if self.predictor is None:
             return
         self.predictor = None
-        # The predictor holds the network, which holds the CUDA tensors. Collect
-        # before emptying the cache, or the freed blocks are still referenced and
-        # empty_cache() returns them to the pool instead of to the driver.
         gc.collect()
         if torch.cuda.is_available():
             torch.cuda.synchronize()
             torch.cuda.empty_cache()
         logger.info("model stopped; GPU memory released")
 
-    def _infer(self, crops, boxes_xyxy, canvas_size, green_crops=None) -> np.ndarray:
-        return infer_precrop_aspect_fit_gpu(
-            crops,
-            boxes_xyxy,
-            canvas_size,
-            self.predictor,
-            green_precrops=green_crops,
-            tall_scale=self.config.tall_scale,
-            wide_scale=self.config.wide_scale,
-            tile_batch_size=self.config.tile_batch_size,
-            use_gaussian=self.config.use_gaussian,
-            amp=self.config.amp,
-            # None -> nnU-Net's argmax (p > 0.5). Raise it to thin the mask.
-            prob_threshold=self.config.get("prob_threshold", None),
-        )
-
     def segment(self, proposal: Proposal) -> np.ndarray:
-        """Segment the proposed wire banks; returns a mask in the CHIP frame."""
-        # Checkpoints trained on both snaps need Snap2's pixels too; the proposal
-        # already carries the green chip crop, so the same boxes cut both views.
-        need_green = wants_second_snap(self.predictor)
-        crops, greens, boxes = [], [], []
+        """Segment the proposed wire banks with Dataset526. Mask is in the resized die frame."""
+        crops, boxes = [], []
         for name, (box, crop) in proposal.regions.items():
             if crop.size == 0:
                 logger.warning("skipping empty region %r", name)
                 continue
             x, y, bw, bh = box
             crops.append(Image.fromarray(cv2.cvtColor(crop, cv2.COLOR_BGR2RGB)))
-            if need_green:
-                gcrop = proposal.chip_green[y:y + bh, x:x + bw]
-                greens.append(Image.fromarray(cv2.cvtColor(gcrop, cv2.COLOR_BGR2RGB)))
             boxes.append((x, y, x + bw, y + bh))
         if not crops:
             raise RuntimeError("no usable wire-bank regions to segment")
+        
         chip_h, chip_w = proposal.chip_rgb.shape[:2]
-        return self._infer(crops, boxes, (chip_w, chip_h),
-                           green_crops=greens if need_green else None)
+        results = inference_precrop(crops, boxes, (chip_w, chip_h), self.predictor)
+        return results
+
+    def _write_overlay(self, image: Path, full_mask: np.ndarray) -> Path:
+        """Blend wire pixels in red onto the original photo and save it."""
+        photo = cv2.imread(str(image), cv2.IMREAD_COLOR)
+        if photo is None:
+            raise RuntimeError(f"could not read {image} for the overlay")
+        if photo.shape[:2] != full_mask.shape:
+            raise RuntimeError(
+                f"overlay size {photo.shape[:2]} does not match mask {full_mask.shape}"
+            )
+        overlay = photo.copy()
+        wire = full_mask > 0
+        red = np.array([40, 40, 255], dtype=np.float32)
+        overlay[wire] = (
+            0.35 * photo[wire].astype(np.float32) + 0.65 * red
+        ).astype(np.uint8)
+        out = self.output_dir / f"{Path(image).stem}_overlay.jpg"
+        cv2.imwrite(str(out), overlay, [int(cv2.IMWRITE_JPEG_QUALITY), 90])
+        return out
 
     def run(
         self,
@@ -130,6 +120,7 @@ class SegmentationPluginInference:
         image_green: Path,
         write_annotations: bool = True,
         min_area: int = 0,
+        mask_overlay: bool = False,
     ) -> np.ndarray | None:
         """Propose, segment, save. Returns the full-snap mask.
 
@@ -150,11 +141,19 @@ class SegmentationPluginInference:
         full_w, full_h = Image.open(image).size
         full_mask = np.zeros((full_h, full_w), dtype=np.uint8)
         x_min, y_min, x_max, y_max = proposal.chip_bbox
+        target_size = (x_max - x_min, y_max - y_min)
+        if chip_mask.shape != (target_size[1], target_size[0]):
+            chip_mask = cv2.resize(
+                chip_mask, target_size, interpolation=cv2.INTER_NEAREST
+            )
         full_mask[y_min:y_max, x_min:x_max] = chip_mask
 
         out = self.output_dir / f"{Path(image).stem}_mask.png"
         cv2.imwrite(str(out), full_mask * 255)
         logger.info("%s -> %s (%d wire pixels)", Path(image).stem, out, full_mask.sum())
+        if mask_overlay:
+            overlay_out = self._write_overlay(image, full_mask)
+            logger.info("%s -> %s", Path(image).stem, overlay_out)
 
         self.last_annotations = self.annotate(full_mask, image, proposal, min_area=min_area)
         if write_annotations:
@@ -181,18 +180,21 @@ class SegmentationPluginInference:
         record = annotate(
             full_mask, image=str(image) if image is not None else None,
             min_area=min_area,
-            # off by default: it costs ~20 s/snap and over-splits on some masks
-            split_merged=bool(self.config.get("split_merged", False)),
         )
         if proposal is not None:
             cx, cy, cx2, cy2 = proposal.chip_bbox
+            scale_x, scale_y = getattr(proposal, "scale_to_full", (1.0, 1.0))
             record["chip_bbox_xyxy"] = [int(cx), int(cy), int(cx2), int(cy2)]
             record["regions"] = [
                 {
                     "name": name,
                     # region boxes are chip-relative; shift them into the original frame
-                    "bbox_xyxy": [int(cx + rx), int(cy + ry),
-                                  int(cx + rx + rw), int(cy + ry + rh)],
+                    "bbox_xyxy": [
+                        int(round(cx + rx * scale_x)),
+                        int(round(cy + ry * scale_y)),
+                        int(round(cx + (rx + rw) * scale_x)),
+                        int(round(cy + (ry + rh) * scale_y)),
+                    ],
                 }
                 for name, ((rx, ry, rw, rh), _crop) in proposal.regions.items()
             ]
@@ -205,7 +207,7 @@ class SegmentationPluginInference:
 # entry-point group. They wrap one module-level plugin so the weights stay
 # resident between init and stop -- which is the whole reason the two exist.
 # Import SegmentationPluginInference directly if you want to manage the
-# lifetime yourself (e.g. two models side by side).
+# lifetime yourself.
 
 _PLUGIN: SegmentationPluginInference | None = None
 
@@ -247,9 +249,13 @@ app = typer.Typer(add_completion=False)
 
 @app.command()
 def main(
-    image: Path = typer.Argument(..., exists=True, help="RGB snap (Snap1)"),
+    image: Path = typer.Argument(
+        ..., exists=True,
+        help="RGB snap, or a folder of *_Snap2.jpg photos",
+    ),
     image_green: Path = typer.Argument(..., exists=True, help="Green snap (Snap2)"),
     config_path: Path = typer.Option(DEFAULT_CONFIG_DIR, "--config-path"),
+    mask_overlay: bool = typer.Option(False, "--mask-overlay", help="Overlay the mask on the image"),
     log_level: str = typer.Option("INFO", "--log-level"),
     annotations: bool = typer.Option(
         True, "--annotations/--no-annotations",
@@ -259,20 +265,41 @@ def main(
         0, "--min-area", help="Drop instances smaller than this many pixels"
     ),
 ) -> None:
-    """Segment wire bonds in one snap pair."""
-    logging.basicConfig(level=log_level.upper(), format="%(levelname)s %(message)s")
-    try:
-        plugin = SegmentationPluginInference(config_path)
-        mask = plugin.run(
-            image, image_green, write_annotations=annotations, min_area=min_area
-        )
-    except (FileNotFoundError, ValueError, AssertionError) as exc:
-        # Operator error (bad model dir, mismatched snap pair, no GPU) -- report it
-        # as a message rather than a traceback; real bugs still propagate.
-        logger.error("%s", exc)
-        raise typer.Exit(code=1)
-    if mask is None:
-        raise typer.Exit(code=1)
+    logging.basicConfig(
+        level=getattr(logging, log_level.upper(), logging.INFO),
+        format="%(levelname)s %(message)s",
+    )
+    if image.is_dir():
+        pairs = [(path, path) for path in sorted(image.glob("*_Snap2.jpg"))]
+        if not pairs:
+            raise SystemExit(f"no *_Snap2.jpg photos in {image}")
+        trace_stem = image.name
+    else:
+        pairs = [(image, image_green)]
+        trace_stem = Path(image).stem
+
+    plugin = SegmentationPluginInference(config_path)
+    plugin.model_init()
+    activities = [ProfilerActivity.CPU, ProfilerActivity.CUDA]
+    with profile(activities=activities, profile_memory=True) as prof:
+        for snap, green in pairs:
+            with record_function("model_inference"):
+                plugin.run(
+                    snap, green,
+                    write_annotations=annotations,
+                    min_area=min_area,
+                    mask_overlay=mask_overlay,
+                )
+
+    for sort_by in ("cpu_memory_usage", "cuda_memory_usage"):
+        table = prof.key_averages().table(sort_by=sort_by, row_limit=10)
+        logger.info("profiler %s\n%s", sort_by, table)
+    trace_dir = plugin.output_dir / "trace"
+    trace_dir.mkdir(parents=True, exist_ok=True)
+    trace_path = trace_dir / f"{trace_stem}_profiler_trace.json"
+    prof.export_chrome_trace(str(trace_path))
+    logger.info("profiler trace -> %s", trace_path)
+
 
 
 if __name__ == "__main__":

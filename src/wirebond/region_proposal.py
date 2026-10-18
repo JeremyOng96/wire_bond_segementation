@@ -1,27 +1,9 @@
 """Region proposal: locate the die, its emitter, and the four wire banks.
 
-Detection runs on the green-channel snap (Snap2) and every box it returns is
-applied to the RGB snap (Snap1), so the two crops stay pixel-aligned.
-
-Geometry
---------
-The four wire banks are derived from the central emitter ALONE. Left and right
-take their vertical extent from the emitter +/-70 px and run out to the chip edge;
-up and down span the emitter +/-400 px horizontally and run to the chip edge. On
-the die side each bank stops 200 px short of the emitter, which is correct for
-this product: the bond pads sit further out than that, so no wire is cut --
-measured on the crop masks, foreground in the last 30 px of the die-side edge is
-0.0000 in all four banks.
-
-This matches ``wirebond_detection2.py`` exactly (verified crop-for-crop), which
-matters because it is the geometry Dataset525 was built from, and therefore the
-framing the weights trained on that dataset expect. Region geometry and training
-set are coupled: changing the padding here changes the input distribution the
-prep scales in ``unet_inference.yaml`` were calibrated for.
-
-An earlier two-emitter geometry was removed. It derived left/right horizontal
-bounds from a second, coarser emitter detection, and reached ~1.27x less area --
-on one snap it excluded the densest wire strip on the whole die.
+The die is the green package crop, resized so its long side is 2048 px. That is
+the frame Dataset526's bank crops were measured in. The four banks are then the
+strips around the central emitter; the pads below were fit so those strips match
+the mask-derived training boxes (median overlap about 0.83) without a mask.
 """
 
 import cv2
@@ -31,7 +13,7 @@ import numpy as np
 from dataclasses import dataclass
 from pathlib import Path
 
-from wirebond.utils import clamp_box, find_center_covering_contour, otsu_mask, save_image
+from wirebond.utils import save_image
 
 logger = logging.getLogger(__name__)
 
@@ -40,12 +22,51 @@ DEFAULT_OUTPUT_DIR = Path("outputs/region_proposal")
 #: Emitter mask threshold, as an offset above Otsu's value. Tightens the mask
 #: around the bright emitter so it does not bleed into the surrounding die.
 EMITTER_THRESHOLD_OFFSET = 15
-#: Bank paddings from wirebond_detection2: (x, y) for left/right and for up/down.
-PAD_LR = (200, 70)
-PAD_UD = (400, 200)
+#: Longest side of the green-die canvas the pads were measured on.
+MAX_SIDE = 2048
+#: (x, y) pads from the emitter to the Dataset526 bank boxes, in that canvas.
+PAD_LR = (76, 28)
+PAD_UD = (128, 78)
+#: Outer margin the mask boxes leave at the die edge, (x for the side banks, y for the top and bottom).
+OUTER = (42, 48)
 
 # (x, y, w, h) in the coordinate frame of the image it was measured on.
 Rect = tuple[int, int, int, int]
+
+
+def otsu_mask(image_bgr: np.ndarray, close_kernel: int, threshold_offset: int = 0) -> np.ndarray:
+    """Grayscale, blur, Otsu threshold, then a rectangular close."""
+    gray = cv2.cvtColor(image_bgr, cv2.COLOR_BGR2GRAY)
+    blurred = cv2.GaussianBlur(gray, (5, 5), 0)
+    otsu_value, thresh = cv2.threshold(blurred, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+    if threshold_offset:
+        _, thresh = cv2.threshold(blurred, otsu_value + threshold_offset, 255, cv2.THRESH_BINARY)
+    kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (close_kernel, close_kernel))
+    return cv2.morphologyEx(thresh, cv2.MORPH_CLOSE, kernel)
+
+
+def clamp_box(box: Rect, width: int, height: int) -> Rect:
+    """Clamp an (x, y, w, h) box so the crop and the box describe the same pixels."""
+    x, y, bw, bh = box
+    x0, y0 = max(0, x), max(0, y)
+    x1, y1 = min(width, x + bw), min(height, y + bh)
+    return x0, y0, x1 - x0, y1 - y0
+
+
+def green_die_bbox(image: np.ndarray) -> tuple[int, int, int, int]:
+    """Dataset524 die box: downsample by 4, green threshold, pad by 8 small pixels."""
+    small = cv2.resize(image, (image.shape[1] // 4, image.shape[0] // 4), interpolation=cv2.INTER_AREA)
+    blue, green, red = (small[:, :, channel].astype(np.int16) for channel in range(3))
+    die = (green > 80) & (green > red + 20) & (green > blue)
+    ys, xs = np.where(die)
+    if len(xs) == 0:
+        return 0, 0, image.shape[1], image.shape[0]
+    pad = 8
+    x0 = max(0, int(xs.min()) - pad) * 4
+    y0 = max(0, int(ys.min()) - pad) * 4
+    x1 = min(image.shape[1], min(small.shape[1], int(xs.max()) + pad + 1) * 4)
+    y1 = min(image.shape[0], min(small.shape[0], int(ys.max()) + pad + 1) * 4)
+    return x0, y0, x1, y1
 
 
 @dataclass
@@ -62,6 +83,7 @@ class Proposal:
     chip_bbox: tuple[int, int, int, int]
     emitter: Rect
     regions: dict[str, tuple[Rect, np.ndarray]]
+    scale_to_full: tuple[float, float]
 
 
 class RegionProposal:
@@ -112,34 +134,18 @@ class RegionProposal:
         h_orig, w_orig = img_green.shape[:2]
         logger.info("read snap pair, size %dx%d", w_orig, h_orig)
 
-        closed_mask = otsu_mask(img_green, close_kernel=40)
-        self._save("01_processing_mask.png", closed_mask)
-
-        contours, _ = cv2.findContours(
-            closed_mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE
-        )
-        target_contour = find_center_covering_contour(contours, w_orig, h_orig)
-        if target_contour is None:
-            logger.warning("no connected region covers the image centre")
+        x_min, y_min, x_max, y_max = green_die_bbox(img_green)
+        if (x_max - x_min) * (y_max - y_min) < (w_orig * h_orig * 0.1):
+            logger.warning("green die is too small to be the package")
             return None
-
-        x, y, bw, bh = cv2.boundingRect(target_contour)
-
-        # Area filter: reject a centre-covering blob too small to be the die.
-        if bw * bh < (w_orig * h_orig * 0.1):
-            logger.warning(
-                "contour covers the centre but is only %.1f%% of the image; treating as noise",
-                100.0 * bw * bh / (w_orig * h_orig),
-            )
-            return None
-
-        padding = 5
-        x_min, y_min = max(0, x - padding), max(0, y - padding)
-        x_max = min(w_orig, x + bw + padding)
-        y_max = min(h_orig, y + bh + padding)
 
         cropped_green = img_green[y_min:y_max, x_min:x_max]
         cropped_rgb = img_origin[y_min:y_max, x_min:x_max]
+        scale = min(1.0, MAX_SIDE / max(cropped_green.shape[:2]))
+        if scale < 1.0:
+            size = (round(cropped_green.shape[1] * scale), round(cropped_green.shape[0] * scale))
+            cropped_green = cv2.resize(cropped_green, size, interpolation=cv2.INTER_AREA)
+            cropped_rgb = cv2.resize(cropped_rgb, size, interpolation=cv2.INTER_AREA)
         self._save("center_covering_chip_green.png", cropped_green)
         self._save("center_covering_chip_rgb.png", cropped_rgb)
 
@@ -217,6 +223,7 @@ class RegionProposal:
         ex, ey, ew, eh = emitter
         pad_lr_x, pad_lr_y = PAD_LR
         pad_ud_x, pad_ud_y = PAD_UD
+        outer_x, outer_y = OUTER
         chip_h, chip_w = chip_rgb.shape[:2]
 
         # Guard style preserved from wirebond_detection2: when padding would run
@@ -233,10 +240,10 @@ class RegionProposal:
         down_y = (ey + eh) if (ey + eh + pad_ud_y > chip_h) else (ey + eh + pad_ud_y)
 
         boxes: dict[str, Rect] = {
-            "left": (0, left_y, left_w, left_h),
-            "right": (right_x, left_y, chip_w - right_x, left_h),
-            "up": (up_x, 0, up_w, up_h),
-            "down": (up_x, down_y, up_w, chip_h - down_y),
+            "left": (outer_x, left_y, left_w - outer_x, left_h),
+            "right": (right_x, left_y, chip_w - outer_x - right_x, left_h),
+            "up": (up_x, outer_y, up_w, up_h - outer_y),
+            "down": (up_x, down_y, up_w, chip_h - outer_y - down_y),
         }
 
         regions: dict[str, tuple[Rect, np.ndarray]] = {}
@@ -269,12 +276,15 @@ class RegionProposal:
             logger.error("emitter detection failed; cannot derive wire regions")
             return None
 
+        full_h, full_w = chip_green.shape[:2]
+        die_w, die_h = chip_bbox[2] - chip_bbox[0], chip_bbox[3] - chip_bbox[1]
         return Proposal(
             chip_green=chip_green,
             chip_rgb=chip_rgb,
             chip_bbox=chip_bbox,
             emitter=emitter,
             regions=self.wire_regions(chip_rgb, emitter),
+            scale_to_full=(die_w / full_w, die_h / full_h),
         )
 
     def run(self, image_path: Path, image_green_path: Path) -> dict[str, Rect] | None:

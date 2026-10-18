@@ -1,31 +1,13 @@
 # U-Net wire-bond segmentation inference.
-model_dir: /home/ubuntu/jeremy/unet_wirebond/checkpoint_525
-checkpoint: checkpoint_final.pth
-tall_scale: 0.75
-wide_scale: 0.90
+model_dir: /home/ubuntu/jeremy/nnunet/nnUNet_results/Dataset526_HRJSnap2Banks/nnUNetTrainer_500ep_optuna_best_cldice_snapshots__nnUNetResEncUNetPlans__2d
+checkpoint: checkpoint_best.pth
+
+# The region proposal finds the four banks from the green die and the emitter.
+# This checkpoint only segments those crops.
+save_regions: true
 tile_step_size: 0.5
-tile_batch_size: 8
 use_gaussian: true
-amp: fp16
-# Cut on the wire-class probability instead of nnU-Net's argmax (which is p>0.5).
-# Raising it thins the mask toward the high-confidence core. Set to null for argmax.
-#
-# 0.85 was chosen by sweeping one set of logits over 7 snaps (see README): pixels
-# fall to 89.7% while total skeleton length holds at 99.6%, so the boundary is
-# shaved without shortening or breaking wires. It also separates wires that the
-# fat p>0.5 boundary had bridged -- instance counts land on 244 and the watershed
-# splitter below then finds nothing more to split, for free and 20 s/snap cheaper.
-prob_threshold: 0.85
 use_mirroring: false
 use_compile: false
-
-# Watershed on the distance transform, to split components that are several
-# wires fused together. Off, and prob_threshold is why: the merges were the fat
-# p>0.5 boundary bridging the gap between neighbours, not wires in contact. At
-# 0.85 they come apart on their own and this splitter finds +0 on every
-# well-formed snap, so enabling it costs ~20 s/snap to do nothing. It also
-# over-splits where recall is already poor (TEST_R1C5: 216 -> 269 against a true
-# 244) because the median-area heuristic misreads a gappy mask.
-split_merged: false
 
 output_dir: outputs/plugin_inference
