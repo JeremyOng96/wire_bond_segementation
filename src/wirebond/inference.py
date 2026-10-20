@@ -1,7 +1,7 @@
 import gc
 import json
 import os
-
+from collections import deque
 import cv2
 import torch
 import hydra
@@ -36,6 +36,7 @@ class SegmentationPluginInference:
             output_dir=self.output_dir / "regions",
             save_intermediates=bool(self.config.get("save_regions", False)),
         )
+        self.queue = deque(maxlen=10)
         self.predictor = None
         self.last_annotations: dict | None = None
 
@@ -78,23 +79,6 @@ class SegmentationPluginInference:
             torch.cuda.empty_cache()
         logger.info("model stopped; GPU memory released")
 
-    def segment(self, proposal: Proposal) -> np.ndarray:
-        """Segment the proposed wire banks with Dataset526. Mask is in the resized die frame."""
-        crops, boxes = [], []
-        for name, (box, crop) in proposal.regions.items():
-            if crop.size == 0:
-                logger.warning("skipping empty region %r", name)
-                continue
-            x, y, bw, bh = box
-            crops.append(Image.fromarray(cv2.cvtColor(crop, cv2.COLOR_BGR2RGB)))
-            boxes.append((x, y, x + bw, y + bh))
-        if not crops:
-            raise RuntimeError("no usable wire-bank regions to segment")
-        
-        chip_h, chip_w = proposal.chip_rgb.shape[:2]
-        results = inference_precrop(crops, boxes, (chip_w, chip_h), self.predictor)
-        return results
-
     def _write_overlay(self, image: Path, full_mask: np.ndarray) -> Path:
         """Blend wire pixels in red onto the original photo and save it."""
         photo = cv2.imread(str(image), cv2.IMREAD_COLOR)
@@ -113,6 +97,22 @@ class SegmentationPluginInference:
         out = self.output_dir / f"{Path(image).stem}_overlay.jpg"
         cv2.imwrite(str(out), overlay, [int(cv2.IMWRITE_JPEG_QUALITY), 90])
         return out
+
+    def segment(self, proposal: Proposal) -> np.ndarray:
+        crops, boxes = [], []
+        for name, (box, crop) in proposal.regions.items():
+            if crop.size == 0:
+                logger.warning("skipping empty region %r", name)
+                continue
+            x, y, bw, bh = box
+            crops.append(Image.fromarray(cv2.cvtColor(crop, cv2.COLOR_BGR2RGB)))
+            boxes.append((x, y, x + bw, y + bh))
+        if not crops:
+            raise RuntimeError("no usable wire-bank regions to segment")
+        
+        chip_h, chip_w = proposal.chip_rgb.shape[:2]
+        results = inference_precrop(crops, boxes, (chip_w, chip_h), self.predictor)
+        return results
 
     def run(
         self,
@@ -199,50 +199,6 @@ class SegmentationPluginInference:
                 for name, ((rx, ry, rw, rh), _crop) in proposal.regions.items()
             ]
         return record
-
-
-# --------------------------------------------------------------- plugin hooks
-#
-# The three callables below are what a host loads from the "wirebond.plugin"
-# entry-point group. They wrap one module-level plugin so the weights stay
-# resident between init and stop -- which is the whole reason the two exist.
-# Import SegmentationPluginInference directly if you want to manage the
-# lifetime yourself.
-
-_PLUGIN: SegmentationPluginInference | None = None
-
-
-def model_init(config_path: Path | None = None) -> SegmentationPluginInference:
-    """Construct (once) and load the shared plugin. Returns it for direct use."""
-    global _PLUGIN
-    if _PLUGIN is None:
-        _PLUGIN = SegmentationPluginInference(config_path)
-    _PLUGIN.model_init()
-    return _PLUGIN
-
-
-def model_infer(
-    image: Path,
-    image_green: Path,
-    write_annotations: bool = True,
-    min_area: int = 0,
-) -> np.ndarray | None:
-    """Segment one snap pair, initialising the shared plugin if needed.
-
-    Returns the full-snap mask, or None if region proposal found no die.
-    """
-    if _PLUGIN is None or _PLUGIN.predictor is None:
-        model_init()
-    return _PLUGIN.run(
-        image, image_green, write_annotations=write_annotations, min_area=min_area
-    )
-
-
-def model_stop() -> None:
-    """Release the shared plugin's GPU memory. The next init/infer reloads it."""
-    if _PLUGIN is not None:
-        _PLUGIN.model_stop()
-
 
 app = typer.Typer(add_completion=False)
 

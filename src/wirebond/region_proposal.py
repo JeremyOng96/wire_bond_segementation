@@ -18,17 +18,12 @@ from wirebond.utils import save_image
 logger = logging.getLogger(__name__)
 
 DEFAULT_OUTPUT_DIR = Path("outputs/region_proposal")
-
-#: Emitter mask threshold, as an offset above Otsu's value. Tightens the mask
-#: around the bright emitter so it does not bleed into the surrounding die.
 EMITTER_THRESHOLD_OFFSET = 15
-#: Longest side of the green-die canvas the pads were measured on.
 MAX_SIDE = 2048
-#: (x, y) pads from the emitter to the Dataset526 bank boxes, in that canvas.
 PAD_LR = (76, 28)
 PAD_UD = (128, 78)
-#: Outer margin the mask boxes leave at the die edge, (x for the side banks, y for the top and bottom).
 OUTER = (42, 48)
+WIDTH_PAD = 0.02
 
 # (x, y, w, h) in the coordinate frame of the image it was measured on.
 Rect = tuple[int, int, int, int]
@@ -104,8 +99,6 @@ class RegionProposal:
         if not self.save_intermediates:
             return None
         return save_image(self.output_dir / name, image)
-
-    # ------------------------------------------------------------------- stages
 
     def chip_detection(
         self, image_path: str | Path, image_green_path: str | Path
@@ -248,6 +241,10 @@ class RegionProposal:
 
         regions: dict[str, tuple[Rect, np.ndarray]] = {}
         for name, box in boxes.items():
+            # Grow the crop sideways by WIDTH_PAD, split across both edges.
+            x, y, bw, bh = box
+            extra = bw * WIDTH_PAD
+            box = (round(x - extra / 2), y, round(bw + extra), bh)
             # Clamp to the chip so the box and the crop always agree. Numpy
             # silently truncates an out-of-range slice, so an unclamped box
             # reports a width the crop does not have -- downstream that either
@@ -261,8 +258,6 @@ class RegionProposal:
                 logger.warning("wire region %r is empty after clamping", name)
             regions[name] = (clamped, crop)
         return regions
-
-    # --------------------------------------------------------------------- main
 
     def propose(self, image_path: Path, image_green_path: Path) -> Proposal | None:
         """Chip crop, emitter and wire-bank regions for one snap pair."""
