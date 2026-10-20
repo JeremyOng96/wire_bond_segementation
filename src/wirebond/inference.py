@@ -117,7 +117,6 @@ class SegmentationPluginInference:
     def run(
         self,
         image: Path,
-        image_green: Path,
         write_annotations: bool = True,
         min_area: int = 0,
         mask_overlay: bool = False,
@@ -132,7 +131,7 @@ class SegmentationPluginInference:
         if self.predictor is None:
             self.model_init()
 
-        proposal = self.proposal.propose(image, image_green)
+        proposal = self.proposal.propose(image)
         if proposal is None:
             logger.error("region proposal failed for %s", image)
             return None
@@ -207,9 +206,8 @@ app = typer.Typer(add_completion=False)
 def main(
     image: Path = typer.Argument(
         ..., exists=True,
-        help="RGB snap, or a folder of *_Snap2.jpg photos",
+        help="Green Snap2 photo, or a folder of *_Snap2.jpg photos",
     ),
-    image_green: Path = typer.Argument(..., exists=True, help="Green snap (Snap2)"),
     config_path: Path = typer.Option(DEFAULT_CONFIG_DIR, "--config-path"),
     mask_overlay: bool = typer.Option(False, "--mask-overlay", help="Overlay the mask on the image"),
     log_level: str = typer.Option("INFO", "--log-level"),
@@ -226,22 +224,22 @@ def main(
         format="%(levelname)s %(message)s",
     )
     if image.is_dir():
-        pairs = [(path, path) for path in sorted(image.glob("*_Snap2.jpg"))]
-        if not pairs:
+        snaps = sorted(image.glob("*_Snap2.jpg"))
+        if not snaps:
             raise SystemExit(f"no *_Snap2.jpg photos in {image}")
         trace_stem = image.name
     else:
-        pairs = [(image, image_green)]
+        snaps = [image]
         trace_stem = Path(image).stem
 
     plugin = SegmentationPluginInference(config_path)
     plugin.model_init()
     activities = [ProfilerActivity.CPU, ProfilerActivity.CUDA]
     with profile(activities=activities, profile_memory=True) as prof:
-        for snap, green in pairs:
+        for snap in snaps:
             with record_function("model_inference"):
                 plugin.run(
-                    snap, green,
+                    snap,
                     write_annotations=annotations,
                     min_area=min_area,
                     mask_overlay=mask_overlay,

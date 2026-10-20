@@ -66,7 +66,7 @@ def green_die_bbox(image: np.ndarray) -> tuple[int, int, int, int]:
 
 @dataclass
 class Proposal:
-    """Everything a downstream segmenter needs from one snap pair.
+    """Everything a downstream segmenter needs from one Snap2.
 
     ``chip_bbox`` is (x_min, y_min, x_max, y_max) in FULL-SNAP coordinates, while
     the boxes inside ``regions`` are in CHIP-CROP coordinates -- that offset is
@@ -101,53 +101,42 @@ class RegionProposal:
         return save_image(self.output_dir / name, image)
 
     def chip_detection(
-        self, image_path: str | Path, image_green_path: str | Path
-    ) -> tuple[np.ndarray, np.ndarray, tuple[int, int, int, int]] | None:
-        """Crop both snaps to the die: the region covering the image centre.
+        self, image_path: str | Path
+    ) -> tuple[np.ndarray, tuple[int, int, int, int]] | None:
+        """Crop one Snap2 to the die.
 
-        Detection runs on the green-channel snap; the same bounding box is
-        applied to the RGB snap so the two crops stay pixel-aligned.
+        The die box comes from the green channel of that photo. The returned
+        crop is the same photo, cut to that box.
 
-        Returns (green_crop, rgb_crop, bbox) with bbox = (x_min, y_min, x_max,
-        y_max) in full-snap coordinates -- needed to place a chip-frame mask back
-        on the full snap -- or None if no contour covers the centre or the one
-        that does is too small to be the die.
+        Returns (crop, bbox) with bbox = (x_min, y_min, x_max, y_max) in
+        full-snap coordinates -- needed to place a chip-frame mask back on the
+        full snap -- or None if the die is missing or too small.
         """
-        img_origin = cv2.imread(str(image_path))
-        img_green = cv2.imread(str(image_green_path))
-        if img_green is None:
-            raise FileNotFoundError(f"cannot read image: {image_green_path}")
-        if img_origin is None:
+        image = cv2.imread(str(image_path))
+        if image is None:
             raise FileNotFoundError(f"cannot read image: {image_path}")
-        if img_origin.shape[:2] != img_green.shape[:2]:
-            raise ValueError(
-                f"snap pair size mismatch: {img_origin.shape[:2]} vs {img_green.shape[:2]}"
-            )
 
-        h_orig, w_orig = img_green.shape[:2]
-        logger.info("read snap pair, size %dx%d", w_orig, h_orig)
+        h_orig, w_orig = image.shape[:2]
+        logger.info("read snap, size %dx%d", w_orig, h_orig)
 
-        x_min, y_min, x_max, y_max = green_die_bbox(img_green)
+        x_min, y_min, x_max, y_max = green_die_bbox(image)
         if (x_max - x_min) * (y_max - y_min) < (w_orig * h_orig * 0.1):
             logger.warning("green die is too small to be the package")
             return None
 
-        cropped_green = img_green[y_min:y_max, x_min:x_max]
-        cropped_rgb = img_origin[y_min:y_max, x_min:x_max]
-        scale = min(1.0, MAX_SIDE / max(cropped_green.shape[:2]))
+        crop = image[y_min:y_max, x_min:x_max]
+        scale = min(1.0, MAX_SIDE / max(crop.shape[:2]))
         if scale < 1.0:
-            size = (round(cropped_green.shape[1] * scale), round(cropped_green.shape[0] * scale))
-            cropped_green = cv2.resize(cropped_green, size, interpolation=cv2.INTER_AREA)
-            cropped_rgb = cv2.resize(cropped_rgb, size, interpolation=cv2.INTER_AREA)
-        self._save("center_covering_chip_green.png", cropped_green)
-        self._save("center_covering_chip_rgb.png", cropped_rgb)
+            size = (round(crop.shape[1] * scale), round(crop.shape[0] * scale))
+            crop = cv2.resize(crop, size, interpolation=cv2.INTER_AREA)
+        self._save("center_covering_chip.png", crop)
 
         logger.info(
             "die cropped to x:%d-%d y:%d-%d (%dx%d)",
             x_min, x_max, y_min, y_max,
-            cropped_rgb.shape[1], cropped_rgb.shape[0],
+            crop.shape[1], crop.shape[0],
         )
-        return cropped_green, cropped_rgb, (x_min, y_min, x_max, y_max)
+        return crop, (x_min, y_min, x_max, y_max)
 
     def emitter_detection(self, chip_green: np.ndarray) -> Rect | None:
         """Find the central emitter using area, aspect ratio and solidity.
@@ -259,32 +248,32 @@ class RegionProposal:
             regions[name] = (clamped, crop)
         return regions
 
-    def propose(self, image_path: Path, image_green_path: Path) -> Proposal | None:
-        """Chip crop, emitter and wire-bank regions for one snap pair."""
-        chip = self.chip_detection(image_path, image_green_path)
+    def propose(self, image_path: Path) -> Proposal | None:
+        """Chip crop, emitter and wire-bank regions for one Snap2."""
+        chip = self.chip_detection(image_path)
         if chip is None:
             return None
-        chip_green, chip_rgb, chip_bbox = chip
+        crop, chip_bbox = chip
 
-        emitter = self.emitter_detection(chip_green)
+        emitter = self.emitter_detection(crop)
         if emitter is None:
             logger.error("emitter detection failed; cannot derive wire regions")
             return None
 
-        full_h, full_w = chip_green.shape[:2]
+        full_h, full_w = crop.shape[:2]
         die_w, die_h = chip_bbox[2] - chip_bbox[0], chip_bbox[3] - chip_bbox[1]
         return Proposal(
-            chip_green=chip_green,
-            chip_rgb=chip_rgb,
+            chip_green=crop,
+            chip_rgb=crop,
             chip_bbox=chip_bbox,
             emitter=emitter,
-            regions=self.wire_regions(chip_rgb, emitter),
+            regions=self.wire_regions(crop, emitter),
             scale_to_full=(die_w / full_w, die_h / full_h),
         )
 
-    def run(self, image_path: Path, image_green_path: Path) -> dict[str, Rect] | None:
-        """Full proposal for one snap pair; saves the crops, returns the boxes."""
-        proposal = self.propose(image_path, image_green_path)
+    def run(self, image_path: Path) -> dict[str, Rect] | None:
+        """Full proposal for one Snap2; saves the crops, returns the boxes."""
+        proposal = self.propose(image_path)
         if proposal is None:
             return None
         stem = Path(image_path).stem
@@ -299,8 +288,7 @@ app = typer.Typer()
 
 @app.command()
 def main(
-    image: Path = typer.Argument(..., exists=True, help="RGB snap (Snap1)"),
-    image_green: Path = typer.Argument(..., exists=True, help="Green snap (Snap2)"),
+    image: Path = typer.Argument(..., exists=True, help="Green Snap2 photo"),
     output_dir: Path = typer.Option(DEFAULT_OUTPUT_DIR, "--output-dir", "-o"),
     log_level: str = typer.Option("INFO", "--log-level"),
 ):
@@ -309,7 +297,7 @@ def main(
         format="%(levelname)s %(message)s",
     )
     proposal = RegionProposal(output_dir=output_dir)
-    boxes = proposal.run(image, image_green)
+    boxes = proposal.run(image)
     if boxes is None:
         raise SystemExit("region proposal failed")
     for name, box in boxes.items():
