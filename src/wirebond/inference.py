@@ -13,6 +13,8 @@ from pathlib import Path
 from wirebond import DEFAULT_CONFIG_DIR
 from wirebond.annotations import annotate
 from wirebond.region_proposal import Proposal, RegionProposal
+from wirebond.region_proposals.sandisk_region_proposal import SanDiskRegionProposal
+from wirebond.region_proposals.osram_region_proposal import OsramRegionProposal
 from wirebond.utils import (
     inference_precrop, make_predictor)
 
@@ -32,10 +34,17 @@ class SegmentationPluginInference:
 
         self.output_dir = Path(self.config.output_dir)
         self.output_dir.mkdir(parents=True, exist_ok=True)
-        self.proposal = RegionProposal(
-            output_dir=self.output_dir / "regions",
-            save_intermediates=bool(self.config.get("save_regions", False)),
-        )
+
+        if self.config.get("osram_region_proposal", False):
+            self.proposal = OsramRegionProposal(
+                output_dir=self.output_dir / "regions",
+                save_intermediates=bool(self.config.get("save_regions", False)),
+            )
+        else:
+            self.proposal = SanDiskRegionProposal(
+                output_dir=self.output_dir / "regions",
+                save_intermediates=bool(self.config.get("save_regions", False)),
+            )
         self.queue = deque(maxlen=10)
         self.predictor = None
         self.last_annotations: dict | None = None
@@ -121,13 +130,7 @@ class SegmentationPluginInference:
         min_area: int = 0,
         mask_overlay: bool = False,
     ) -> np.ndarray | None:
-        """Propose, segment, save. Returns the full-snap mask.
 
-        Also writes ``<stem>_annotations.json`` (RLE + xyxy boxes in ORIGINAL-image
-        coordinates) unless ``write_annotations`` is off. The return value stays the
-        mask array; grab the record itself from :attr:`last_annotations` or by
-        calling :meth:`annotate` directly.
-        """
         if self.predictor is None:
             self.model_init()
 
@@ -204,11 +207,14 @@ app = typer.Typer(add_completion=False)
 
 @app.command()
 def main(
-    image: Path = typer.Argument(
+    image_path: Path = typer.Argument(
         ..., exists=True,
-        help="Green Snap2 photo, or a folder of *_Snap2.jpg photos",
     ),
     config_path: Path = typer.Option(DEFAULT_CONFIG_DIR, "--config-path"),
+    config_name: str = typer.Option(
+        "unet_inference", "--config-name",
+        help="Yaml stem inside --config-path, e.g. sandisk_inference or osram_inference",
+    ),
     mask_overlay: bool = typer.Option(False, "--mask-overlay", help="Overlay the mask on the image"),
     log_level: str = typer.Option("INFO", "--log-level"),
     annotations: bool = typer.Option(
@@ -223,34 +229,25 @@ def main(
         level=getattr(logging, log_level.upper(), logging.INFO),
         format="%(levelname)s %(message)s",
     )
-    if image.is_dir():
-        snaps = sorted(image.glob("*_Snap2.jpg"))
-        if not snaps:
-            raise SystemExit(f"no *_Snap2.jpg photos in {image}")
-        trace_stem = image.name
-    else:
-        snaps = [image]
-        trace_stem = Path(image).stem
 
-    plugin = SegmentationPluginInference(config_path)
+    plugin = SegmentationPluginInference(config_path, config_name)
     plugin.model_init()
     activities = [ProfilerActivity.CPU, ProfilerActivity.CUDA]
     with profile(activities=activities, profile_memory=True) as prof:
-        for snap in snaps:
-            with record_function("model_inference"):
-                plugin.run(
-                    snap,
-                    write_annotations=annotations,
-                    min_area=min_area,
-                    mask_overlay=mask_overlay,
-                )
+        with record_function("model_inference"):
+            plugin.run(
+                image_path,
+                write_annotations=annotations,
+                min_area=min_area,
+                mask_overlay=mask_overlay,
+            )
 
     for sort_by in ("cpu_memory_usage", "cuda_memory_usage"):
         table = prof.key_averages().table(sort_by=sort_by, row_limit=10)
         logger.info("profiler %s\n%s", sort_by, table)
     trace_dir = plugin.output_dir / "trace"
     trace_dir.mkdir(parents=True, exist_ok=True)
-    trace_path = trace_dir / f"{trace_stem}_profiler_trace.json"
+    trace_path = trace_dir / f"{image_path.stem}_profiler_trace.json"
     prof.export_chrome_trace(str(trace_path))
     logger.info("profiler trace -> %s", trace_path)
 

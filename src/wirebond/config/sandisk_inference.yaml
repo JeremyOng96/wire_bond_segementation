@@ -1,0 +1,13 @@
+# U-Net wire-bond segmentation inference.
+model_dir: /home/ubuntu/jeremy/nnunet/nnUNet_results/Dataset530_SandiskCrops/nnUNetTrainer_500ep_optuna_best_cldice_snapshots__nnUNetResEncUNetPlans__2d
+checkpoint: checkpoint_best.pth
+
+# The region proposal finds the four banks from the green die and the emitter.
+# This checkpoint only segments those crops.
+save_regions: true
+tile_step_size: 0.5
+use_gaussian: true
+use_mirroring: false
+use_compile: false
+
+output_dir: outputs/sandisk_inference
