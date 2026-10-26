@@ -27,10 +27,11 @@ Pass one green Snap2. The die is found from that photo's green channel, and the 
 uv run wirebond-infer P_R1C2_Snap2.jpg --mask-overlay
 ```
 
-A folder of photos works too. Every `*_Snap2.jpg` inside it is segmented on its own.
+`--config-name` is the yaml stem in `src/wirebond/config`. Osram uses the die-and-emitter proposal; Sandisk uses the right-edge crops.
 
 ```bash
-uv run wirebond-infer /data/FOV --mask-overlay
+uv run wirebond-infer P_R1C2_Snap2.jpg --config-name osram_inference --mask-overlay
+uv run wirebond-infer "ACTUAL RUN4_1_R1C1_FAIL_Snap1.jpg" --config-name sandisk_inference --mask-overlay
 ```
 
 Useful flags:
@@ -40,10 +41,11 @@ Useful flags:
 | `--mask-overlay` | off | Also write a JPEG with wires tinted red |
 | `--no-annotations` | annotations on | Skip the JSON file |
 | `--min-area N` | `0` | Drop wires smaller than N pixels |
-| `--config-path DIR` | the yaml shipped in the package | Directory that contains your own `unet_inference.yaml` |
+| `--config-path DIR` | the config directory shipped in the package | Directory that contains the yaml files |
+| `--config-name NAME` | `unet_inference` | Which yaml to load: `unet_inference`, `osram_inference`, or `sandisk_inference` |
 | `--log-level` | `INFO` | `DEBUG`, `INFO`, `WARNING`, or `ERROR` |
 
-Files land in `outputs/plugin_inference/`, relative to the directory you ran from:
+Files land under the `output_dir` in the chosen yaml (`outputs/plugin_inference/`, `outputs/osram_inference/`, or `outputs/sandisk_inference/`), relative to the directory you ran from:
 
 ```
 outputs/plugin_inference/
@@ -56,7 +58,7 @@ outputs/plugin_inference/
 
 The command-line tool always records a PyTorch profiler trace. That trace is useful for timing, and it slows the run down. For a batch of photos, use the Python API below and leave the profiler out.
 
-If the die or the emitter cannot be found, that photo is skipped and a message is logged. The command continues with the next file.
+If the die or the emitter cannot be found, that photo is skipped and a message is logged.
 
 ## Use it from Python
 
@@ -83,7 +85,11 @@ plugin.model_stop()  # drop the weights and free GPU memory
 
 `write_annotations=False` still fills `plugin.last_annotations`. It only skips the JSON file on disk.
 
-Pass `config_path` to `SegmentationPluginInference` when the yaml lives somewhere else. The argument is the directory, and the file inside it must be named `unet_inference.yaml`.
+Pass `config_name` to select the yaml stem, and `config_path` when that file lives in another directory.
+
+```python
+plugin = SegmentationPluginInference(config_name="osram_inference")
+```
 
 ## Read the annotations
 
@@ -146,7 +152,7 @@ A shortened record from one 10272×7784 Snap2 looks like this:
 
 ## Configuration
 
-Edit `src/wirebond/config/unet_inference.yaml`, or copy it and pass the copy's directory with `--config-path`.
+The shipped configs are `unet_inference.yaml`, `osram_inference.yaml`, and `sandisk_inference.yaml`. Pass the stem with `--config-name`, or copy a file and point `--config-path` at its directory.
 
 | Key | Shipped value | Meaning |
 |---|---|---|
@@ -157,6 +163,7 @@ Edit `src/wirebond/config/unet_inference.yaml`, or copy it and pass the copy's d
 | `use_mirroring` | `false` | Mirror test-time augmentation. Turning it on is slower. |
 | `use_compile` | `false` | `torch.compile` via nnU-Net |
 | `save_regions` | `true` | Write the die crop, threshold masks, and emitter crop under `output_dir/regions/` |
-| `output_dir` | `outputs/plugin_inference` | Where masks, JSON, and overlays go. Relative paths use the current directory. |
+| `osram_region_proposal` | `true` in `osram_inference.yaml` | Osram die-and-emitter proposal. Omitted or `false` uses the Sandisk proposal. |
+| `output_dir` | `outputs/plugin_inference` | Where masks, JSON, and overlays go. Osram and Sandisk use `outputs/osram_inference` and `outputs/sandisk_inference`. Relative paths use the current directory. |
 
 A pixel is wire when the network's wire probability is above 0.5.
