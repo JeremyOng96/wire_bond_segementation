@@ -21,11 +21,8 @@ The path shipped in `src/wirebond/config/unet_inference.yaml` is specific to the
 
 ## Segment a photo
 
-Pass one green Snap2. The die is found from that photo's green channel, and the same photo is what the network segments.
-
-```bash
-uv run wirebond-infer P_R1C2_Snap2.jpg --mask-overlay
-```
+Pass an image using the provided example. Use different configs for different pre and post processing and weights. Update the configs 
+to point at different source.
 
 `--config-name` is the yaml stem in `src/wirebond/config`. Osram uses the die-and-emitter proposal; Sandisk uses the right-edge crops.
 

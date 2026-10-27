@@ -12,7 +12,7 @@ from PIL import Image
 from pathlib import Path
 from wirebond import DEFAULT_CONFIG_DIR
 from wirebond.annotations import annotate
-from wirebond.region_proposal import Proposal, RegionProposal
+from wirebond.region_proposals.region_proposal import Proposal
 from wirebond.region_proposals.sandisk_region_proposal import SanDiskRegionProposal
 from wirebond.region_proposals.osram_region_proposal import OsramRegionProposal
 from wirebond.utils import (
@@ -35,15 +35,23 @@ class SegmentationPluginInference:
         self.output_dir = Path(self.config.output_dir)
         self.output_dir.mkdir(parents=True, exist_ok=True)
 
+        region_output_dir = self.config.get("region_output_dir", self.output_dir / "regions")
+        save_regions = bool(self.config.get("save_regions", False))
         if self.config.get("osram_region_proposal", False):
             self.proposal = OsramRegionProposal(
-                output_dir=self.output_dir / "regions",
-                save_intermediates=bool(self.config.get("save_regions", False)),
+                output_dir=region_output_dir,
+                save_intermediates=save_regions,
+                emitter_threshold_offset=self.config.emitter_threshold_offset,
+                max_side=self.config.max_side,
+                pad_lr=tuple(self.config.pad_lr),
+                pad_ud=tuple(self.config.pad_ud),
+                outer=tuple(self.config.outer),
+                width_pad=self.config.width_pad,
             )
         else:
             self.proposal = SanDiskRegionProposal(
-                output_dir=self.output_dir / "regions",
-                save_intermediates=bool(self.config.get("save_regions", False)),
+                output_dir=region_output_dir,
+                save_intermediates=save_regions,
             )
         self.queue = deque(maxlen=10)
         self.predictor = None
@@ -107,7 +115,7 @@ class SegmentationPluginInference:
         cv2.imwrite(str(out), overlay, [int(cv2.IMWRITE_JPEG_QUALITY), 90])
         return out
 
-    def segment(self, proposal: Proposal) -> np.ndarray:
+    def segment(self, proposal) -> np.ndarray:
         crops, boxes = [], []
         for name, (box, crop) in proposal.regions.items():
             if crop.size == 0:
@@ -119,7 +127,7 @@ class SegmentationPluginInference:
         if not crops:
             raise RuntimeError("no usable wire-bank regions to segment")
         
-        chip_h, chip_w = proposal.chip_rgb.shape[:2]
+        chip_h, chip_w = proposal.image.shape[:2]
         results = inference_precrop(crops, boxes, (chip_w, chip_h), self.predictor)
         return results
 
@@ -142,7 +150,7 @@ class SegmentationPluginInference:
 
         full_w, full_h = Image.open(image).size
         full_mask = np.zeros((full_h, full_w), dtype=np.uint8)
-        x_min, y_min, x_max, y_max = proposal.chip_bbox
+        x_min, y_min, x_max, y_max = proposal.bbox
         target_size = (x_max - x_min, y_max - y_min)
         if chip_mask.shape != (target_size[1], target_size[0]):
             chip_mask = cv2.resize(
@@ -184,7 +192,7 @@ class SegmentationPluginInference:
             min_area=min_area,
         )
         if proposal is not None:
-            cx, cy, cx2, cy2 = proposal.chip_bbox
+            cx, cy, cx2, cy2 = proposal.bbox
             scale_x, scale_y = getattr(proposal, "scale_to_full", (1.0, 1.0))
             record["chip_bbox_xyxy"] = [int(cx), int(cy), int(cx2), int(cy2)]
             record["regions"] = [
@@ -201,6 +209,43 @@ class SegmentationPluginInference:
                 for name, ((rx, ry, rw, rh), _crop) in proposal.regions.items()
             ]
         return record
+
+_PLUGIN: SegmentationPluginInference | None = None
+
+
+def model_init(
+    config_path: Path | None = None, config_name: str = "unet_inference"
+) -> SegmentationPluginInference:
+    """Construct (once) and load the shared plugin. Returns it for direct use."""
+    global _PLUGIN
+    if _PLUGIN is None:
+        _PLUGIN = SegmentationPluginInference(config_path, config_name)
+    _PLUGIN.model_init()
+    return _PLUGIN
+
+
+def model_infer(
+    image: Path,
+    write_annotations: bool = True,
+    min_area: int = 0,
+    mask_overlay: bool = False,
+) -> np.ndarray | None:
+    """Segment one photo, initialising the shared plugin if needed.
+
+    Returns the full-photo mask, or None if region proposal found nothing.
+    """
+    if _PLUGIN is None or _PLUGIN.predictor is None:
+        model_init()
+    return _PLUGIN.run(
+        image, write_annotations=write_annotations, min_area=min_area, mask_overlay=mask_overlay
+    )
+
+
+def model_stop() -> None:
+    """Release the shared plugin's GPU memory. The next init/infer reloads it."""
+    if _PLUGIN is not None:
+        _PLUGIN.model_stop()
+
 
 app = typer.Typer(add_completion=False)
 

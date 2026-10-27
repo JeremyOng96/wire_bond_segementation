@@ -10,9 +10,9 @@ import cv2
 import typer
 import logging
 import numpy as np
-from dataclasses import dataclass
 from pathlib import Path
 
+from wirebond.region_proposals.region_proposal import Proposal, RegionProposal, Rect
 from wirebond.utils import save_image
 
 logger = logging.getLogger(__name__)
@@ -24,9 +24,6 @@ PAD_LR = (76, 28)
 PAD_UD = (128, 78)
 OUTER = (42, 48)
 WIDTH_PAD = 0.02
-
-# (x, y, w, h) in the coordinate frame of the image it was measured on.
-Rect = tuple[int, int, int, int]
 
 
 def otsu_mask(image_bgr: np.ndarray, close_kernel: int, threshold_offset: int = 0) -> np.ndarray:
@@ -64,33 +61,28 @@ def green_die_bbox(image: np.ndarray) -> tuple[int, int, int, int]:
     return x0, y0, x1, y1
 
 
-@dataclass
-class Proposal:
-    """Everything a downstream segmenter needs from one Snap2.
-
-    ``chip_bbox`` is (x_min, y_min, x_max, y_max) in FULL-SNAP coordinates, while
-    the boxes inside ``regions`` are in CHIP-CROP coordinates -- that offset is
-    what lets a chip-frame mask be pasted back onto the full snap.
-    """
-
-    chip_green: np.ndarray
-    chip_rgb: np.ndarray
-    chip_bbox: tuple[int, int, int, int]
-    emitter: Rect
-    regions: dict[str, tuple[Rect, np.ndarray]]
-    scale_to_full: tuple[float, float]
-
-
-class OsramRegionProposal:
+class OsramRegionProposal(RegionProposal):
     """Detects the die, its central emitter, and the surrounding wire banks."""
 
     def __init__(
         self,
         output_dir: Path | None = None,
         save_intermediates: bool = False,
+        emitter_threshold_offset: int = EMITTER_THRESHOLD_OFFSET,
+        max_side: int = MAX_SIDE,
+        pad_lr: tuple[int, int] = PAD_LR,
+        pad_ud: tuple[int, int] = PAD_UD,
+        outer: tuple[int, int] = OUTER,
+        width_pad: float = WIDTH_PAD,
     ) -> None:
         self.save_intermediates = save_intermediates
         self.output_dir = Path(output_dir) if output_dir else DEFAULT_OUTPUT_DIR
+        self.emitter_threshold_offset = emitter_threshold_offset
+        self.max_side = max_side
+        self.pad_lr = tuple(pad_lr)
+        self.pad_ud = tuple(pad_ud)
+        self.outer = tuple(outer)
+        self.width_pad = width_pad
         if save_intermediates:
             self.output_dir.mkdir(parents=True, exist_ok=True)
 
@@ -125,7 +117,7 @@ class OsramRegionProposal:
             return None
 
         crop = image[y_min:y_max, x_min:x_max]
-        scale = min(1.0, MAX_SIDE / max(crop.shape[:2]))
+        scale = min(1.0, self.max_side / max(crop.shape[:2]))
         if scale < 1.0:
             size = (round(crop.shape[1] * scale), round(crop.shape[0] * scale))
             crop = cv2.resize(crop, size, interpolation=cv2.INTER_AREA)
@@ -148,7 +140,7 @@ class OsramRegionProposal:
         near 1.0, a hollow frame scores far lower.
         """
         closed_mask = otsu_mask(chip_green, close_kernel=1,
-                                threshold_offset=EMITTER_THRESHOLD_OFFSET)
+                                threshold_offset=self.emitter_threshold_offset)
         self._save("02_processing_mask.png", closed_mask)
 
         kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (50, 50))
@@ -203,9 +195,9 @@ class OsramRegionProposal:
     ) -> dict[str, tuple[Rect, np.ndarray]]:
         """The four wire-bank crops around the emitter. See the module docstring."""
         ex, ey, ew, eh = emitter
-        pad_lr_x, pad_lr_y = PAD_LR
-        pad_ud_x, pad_ud_y = PAD_UD
-        outer_x, outer_y = OUTER
+        pad_lr_x, pad_lr_y = self.pad_lr
+        pad_ud_x, pad_ud_y = self.pad_ud
+        outer_x, outer_y = self.outer
         chip_h, chip_w = chip_rgb.shape[:2]
 
         # Guard style preserved from wirebond_detection2: when padding would run
@@ -232,7 +224,7 @@ class OsramRegionProposal:
         for name, box in boxes.items():
             # Grow the crop sideways by WIDTH_PAD, split across both edges.
             x, y, bw, bh = box
-            extra = bw * WIDTH_PAD
+            extra = bw * self.width_pad
             box = (round(x - extra / 2), y, round(bw + extra), bh)
             # Clamp to the chip so the box and the crop always agree. Numpy
             # silently truncates an out-of-range slice, so an unclamped box
@@ -263,9 +255,8 @@ class OsramRegionProposal:
         full_h, full_w = crop.shape[:2]
         die_w, die_h = chip_bbox[2] - chip_bbox[0], chip_bbox[3] - chip_bbox[1]
         return Proposal(
-            chip_green=crop,
-            chip_rgb=crop,
-            chip_bbox=chip_bbox,
+            image=crop,
+            bbox=chip_bbox,
             emitter=emitter,
             regions=self.wire_regions(crop, emitter),
             scale_to_full=(die_w / full_w, die_h / full_h),

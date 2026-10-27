@@ -12,3 +12,12 @@ use_compile: false
 
 output_dir: outputs/osram_inference
 osram_region_proposal: true
+
+# Region proposal. These are the Osram die, emitter, and wire-bank constants.
+region_output_dir: outputs/region_proposal
+emitter_threshold_offset: 15
+max_side: 2048
+pad_lr: [76, 28]
+pad_ud: [128, 78]
+outer: [42, 48]
+width_pad: 0.02

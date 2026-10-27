@@ -5,13 +5,10 @@ from pathlib import Path
 import cv2
 import numpy as np
 
-from wirebond.region_proposal import Proposal
+from wirebond.region_proposals.region_proposal import Proposal, RegionProposal
 from wirebond.utils import save_image
 
 logger = logging.getLogger(__name__)
-
-DEFAULT_OUTPUT_DIR = Path("outputs/region_proposal")
-
 
 @dataclass
 class SandiskRegionProposal:
@@ -21,7 +18,7 @@ class SandiskRegionProposal:
     threshold: int = 50
 
 
-class SanDiskRegionProposal:
+class SanDiskRegionProposal(RegionProposal):
     """Right edge, full height, of the two largest bright blocks on a Snap1 photo.
 
     Unlike the HRJ/Osram die, nothing here is resized: ``propose`` returns a
@@ -96,10 +93,8 @@ class SanDiskRegionProposal:
 
         full_h, full_w = image.shape[:2]
         return Proposal(
-            chip_green=image,
-            chip_rgb=image,
-            chip_bbox=(0, 0, full_w, full_h),
-            emitter=(0, 0, 0, 0),
+            image=image,
+            bbox=(0, 0, full_w, full_h),
             regions=regions,
             scale_to_full=(1.0, 1.0),
         )
