@@ -1,6 +1,8 @@
 import gc
 import json
 import os
+import time
+from concurrent.futures import ThreadPoolExecutor
 from collections import deque
 import cv2
 import torch
@@ -58,6 +60,11 @@ class SegmentationPluginInference:
         self.last_annotations: dict | None = None
 
     @property
+    def batch_size(self) -> int:
+        """Sliding-window patches per forward pass (1 = stock nnU-Net path)."""
+        return int(self.config.get("batch_size", 1))
+
+    @property
     def model_dir(self) -> Path:
         """Trained-model folder. WIREBOND_MODEL_DIR wins; relative paths are cwd-relative."""
         return Path(os.environ.get("WIREBOND_MODEL_DIR", self.config.model_dir)).expanduser()
@@ -83,7 +90,9 @@ class SegmentationPluginInference:
         # model warmup
         for size in ((patch[1] // 2, patch[0] * 2), (patch[1] * 3, patch[0])):
             blank = Image.new("RGB", size, (128, 128, 128))
-            inference_precrop([blank], [(0, 0, *size)], size, self.predictor)
+            inference_precrop(
+                [blank], [(0, 0, *size)], size, self.predictor, batch_size=self.batch_size
+            )
         torch.cuda.synchronize()
 
     def model_stop(self) -> None:
@@ -128,7 +137,9 @@ class SegmentationPluginInference:
             raise RuntimeError("no usable wire-bank regions to segment")
         
         chip_h, chip_w = proposal.image.shape[:2]
-        results = inference_precrop(crops, boxes, (chip_w, chip_h), self.predictor)
+        results = inference_precrop(
+            crops, boxes, (chip_w, chip_h), self.predictor, batch_size=self.batch_size
+        )
         return results
 
     def run(
@@ -158,20 +169,36 @@ class SegmentationPluginInference:
             )
         full_mask[y_min:y_max, x_min:x_max] = chip_mask
 
-        out = self.output_dir / f"{Path(image).stem}_mask.png"
-        cv2.imwrite(str(out), full_mask * 255)
-        logger.info("%s -> %s (%d wire pixels)", Path(image).stem, out, full_mask.sum())
-        if mask_overlay:
-            overlay_out = self._write_overlay(image, full_mask)
-            logger.info("%s -> %s", Path(image).stem, overlay_out)
+        stem = Path(image).stem
+        out = self.output_dir / f"{stem}_mask.png"
 
-        self.last_annotations = self.annotate(full_mask, image, proposal, min_area=min_area)
+        # Mask PNG, overlay and annotations are independent and mostly OpenCV/NumPy
+        # (which release the GIL), so run them side by side. The ``with`` block
+        # waits for all three before run() returns, so outputs are complete and
+        # last_annotations is this photo's.
+        t0 = time.perf_counter()
+        with ThreadPoolExecutor(max_workers=3) as executor:
+            mask_future = executor.submit(cv2.imwrite, str(out), full_mask * 255)
+            overlay_future = (
+                executor.submit(self._write_overlay, image, full_mask) if mask_overlay else None
+            )
+            ann_future = executor.submit(
+                self.annotate, full_mask, image, proposal, min_area=min_area
+            )
+            if not mask_future.result():  # .result() re-raises any thread exception
+                raise RuntimeError(f"could not write {out}")
+            logger.info("%s -> %s (%d wire pixels)", stem, out, full_mask.sum())
+            if overlay_future is not None:
+                logger.info("%s -> %s", stem, overlay_future.result())
+            self.last_annotations = ann_future.result()
+        logger.info("%s: mask/overlay/annotations in %.2fs", stem, time.perf_counter() - t0)
+
         if write_annotations:
             ann_out = self.output_dir / f"{Path(image).stem}_annotations.json"
             ann_out.write_text(json.dumps(self.last_annotations))
             logger.info(
                 "%s -> %s (%d instances)",
-                Path(image).stem, ann_out, self.last_annotations["num_instances"],
+                stem, ann_out, self.last_annotations["num_instances"],
             )
         return full_mask
 
