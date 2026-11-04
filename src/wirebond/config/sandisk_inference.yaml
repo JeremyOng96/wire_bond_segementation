@@ -13,5 +13,7 @@ use_compile: false
 # Sliding-window patches per forward pass; 1 = stock nnU-Net (one patch at a time).
 batch_size: 8
 
+crop_start_x: 1500
+crop_end_x: 6900
 output_dir: outputs/sandisk_inference
 region_output_dir: outputs/region_proposal

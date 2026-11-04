@@ -15,7 +15,8 @@ from pathlib import Path
 from wirebond import DEFAULT_CONFIG_DIR
 from wirebond.annotations import annotate
 from wirebond.region_proposals.region_proposal import Proposal
-from wirebond.region_proposals.sandisk_region_proposal import SanDiskRegionProposal
+from wirebond.region_proposals.sandisk_region_proposal import (
+    SanDiskRegionProposal, SandiskRegionProposalConfig)
 from wirebond.region_proposals.osram_region_proposal import OsramRegionProposal
 from wirebond.utils import (
     inference_precrop, make_predictor)
@@ -52,6 +53,10 @@ class SegmentationPluginInference:
             )
         else:
             self.proposal = SanDiskRegionProposal(
+                config=SandiskRegionProposalConfig(
+                    crop_start_x=int(self.config.get("crop_start_x", 0)),
+                    crop_end_x=self.config.get("crop_end_x", None),
+                ),
                 output_dir=region_output_dir,
                 save_intermediates=save_regions,
             )
@@ -202,6 +207,28 @@ class SegmentationPluginInference:
             )
         return full_mask
 
+    @staticmethod
+    def _mask_regions(proposal: Proposal) -> list[tuple[int, int, int, int]]:
+        """Full-frame xyxy boxes that hold every segmented pixel.
+
+        Region boxes are in chip-crop coordinates; the chip mask is resized onto
+        ``proposal.bbox`` with nearest-neighbour, so each mapped box is padded by
+        a couple of source pixels to cover rounding. ``annotate`` checks the
+        boxes really hold the whole mask and falls back to the full frame if not.
+        """
+        cx, cy, _, _ = proposal.bbox
+        sx, sy = getattr(proposal, "scale_to_full", (1.0, 1.0))
+        pad_x, pad_y = int(np.ceil(sx)) + 1, int(np.ceil(sy)) + 1
+        return [
+            (
+                int(np.floor(cx + rx * sx)) - pad_x,
+                int(np.floor(cy + ry * sy)) - pad_y,
+                int(np.ceil(cx + (rx + rw) * sx)) + pad_x,
+                int(np.ceil(cy + (ry + rh) * sy)) + pad_y,
+            )
+            for (rx, ry, rw, rh), _crop in proposal.regions.values()
+        ]
+
     def annotate(
         self,
         full_mask: np.ndarray,
@@ -217,6 +244,7 @@ class SegmentationPluginInference:
         record = annotate(
             full_mask, image=str(image) if image is not None else None,
             min_area=min_area,
+            regions=self._mask_regions(proposal) if proposal is not None else None,
         )
         if proposal is not None:
             cx, cy, cx2, cy2 = proposal.bbox

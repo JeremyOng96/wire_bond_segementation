@@ -31,6 +31,9 @@ class SandiskRegionProposalConfig:
     small_min_aspect: float = 0.4
     max_large: int = 2
     max_small: int = 2
+    # Only search columns [crop_start_x, crop_end_x); boxes stay in full-photo coordinates.
+    crop_start_x: int = 0
+    crop_end_x: int | None = None
 
 
 # Backwards-compatible name used by older callers.
@@ -66,8 +69,10 @@ class SanDiskRegionProposal(RegionProposal):
     def find_boxes(self, image: np.ndarray) -> dict[str, Rect]:
         """Return ``{"crop1": (x, y, w, h), ...}`` for the regions found in ``image``."""
         cfg = self.config
-        # Foreground if any channel > threshold. Same result as
-        # np.any(image > t, axis=2) but ~5x faster on a 9344x7786 photo.
+
+        # Search only a column window of the photo; shift boxes back by x0 below.
+        x0 = cfg.crop_start_x
+        image = image[:, x0:cfg.crop_end_x]
         channel_max = cv2.max(cv2.max(image[..., 0], image[..., 1]), image[..., 2])
         _, binary = cv2.threshold(channel_max, cfg.threshold, 255, cv2.THRESH_BINARY)
         binary = cv2.dilate(binary, np.ones(cfg.kernel_size, np.uint8))
@@ -86,10 +91,10 @@ class SanDiskRegionProposal(RegionProposal):
         for i, s in enumerate(large[: cfg.max_large], start=1):
             x, y, w, h = map(int, s[:4])
             width = min(cfg.pad_width, w)
-            boxes[f"crop{i}"] = (x + w - width, y, width, h)
+            boxes[f"crop{i}"] = (x0 + x + w - width, y, width, h)
         for i, s in enumerate(small[: cfg.max_small], start=cfg.max_large + 1):
             x, y, w, h = map(int, s[:4])
-            boxes[f"crop{i}"] = (x, y, w, h)
+            boxes[f"crop{i}"] = (x0 + x, y, w, h)
         return boxes
 
     def propose(self, image_path: Path) -> Proposal | None:
