@@ -1,3 +1,4 @@
+import math
 import os
 import cv2
 import torch
@@ -51,14 +52,32 @@ def preprocess_crop(
     )
     return tensor, props
 
+def shift_background_logit(logits: torch.Tensor, threshold: float) -> torch.Tensor:
+    """Move the background logit so a later argmax keeps wire only when P(wire) > threshold.
+
+    For two classes, P(wire) > t exactly when logit_wire > logit_bg + log(t / (1-t)).
+    t == 0.5 is the nnU-Net argmax and leaves the logits unchanged.
+    """
+    if threshold == 0.5:
+        return logits
+    if not 0.0 < threshold < 1.0:
+        raise ValueError(f"probability_threshold must be between 0 and 1, got {threshold}")
+    margin = math.log(threshold / (1.0 - threshold))
+    shifted = logits.clone()
+    shifted[0] = shifted[0] + margin
+    return shifted
+
+
 @torch.inference_mode()
 def predict_mask_from_preprocessed(
     predictor: nnUNetPredictor,
     data: torch.Tensor,
     props: dict,
+    probability_threshold: float = 0.5,
 ) -> np.ndarray:
-    """Sliding-window logits on GPU, then nnU-Net argmax (wire probability > 0.5)."""
+    """Sliding-window logits on GPU, then argmax at ``probability_threshold``."""
     logits = predictor.predict_logits_from_preprocessed_data(data)
+    logits = shift_background_logit(logits, probability_threshold)
     seg = convert_predicted_logits_to_segmentation_with_correct_shape(
         logits,
         predictor.plans_manager,
@@ -75,10 +94,13 @@ def predict_mask_from_preprocessed(
 def predict_crop_mask_gpu(
     predictor: nnUNetPredictor,
     image: Image.Image,
+    probability_threshold: float = 0.5,
 ) -> np.ndarray:
     """Full crop path: PIL -> preprocess -> GPU infer -> binary mask (H, W)."""
     data, props = preprocess_crop(predictor, image)
-    return predict_mask_from_preprocessed(predictor, data, props)
+    return predict_mask_from_preprocessed(
+        predictor, data, props, probability_threshold=probability_threshold
+    )
 
 
 def _gpu_preprocessable(predictor: nnUNetPredictor) -> bool:
@@ -128,6 +150,7 @@ def predict_crop_masks_batched(
     predictor: nnUNetPredictor,
     images: list[Image.Image],
     batch_size: int,
+    probability_threshold: float = 0.5,
 ) -> list[np.ndarray]:
     """Like ``predict_crop_mask_gpu`` for several crops, but ``batch_size`` patches per forward.
 
@@ -140,7 +163,10 @@ def predict_crop_masks_batched(
     Supports a single fold without test-time mirroring (our inference config).
     """
     if len(predictor.list_of_parameters) != 1 or predictor.use_mirroring:
-        return [predict_crop_mask_gpu(predictor, image) for image in images]
+        return [
+            predict_crop_mask_gpu(predictor, image, probability_threshold=probability_threshold)
+            for image in images
+        ]
 
     from acvl_utils.cropping_and_padding.padding import pad_nd_image
     from nnunetv2.inference.sliding_window_prediction import compute_gaussian
@@ -200,9 +226,11 @@ def predict_crop_masks_batched(
         logits = torch.div(crop["logits"], crop["weights"])
         if torch.any(torch.isinf(logits)):
             raise RuntimeError("inf in predicted logits")
+        logits = shift_background_logit(logits, probability_threshold)
         logits = logits[(slice(None), *crop["revert"][1:])]
         if on_gpu:
-            # argmax over classes (== nnU-Net's softmax+argmax), then undo crop-to-nonzero
+            # argmax over classes, after the background logit was shifted to the
+            # requested probability threshold, then undo crop-to-nonzero
             (y0, y1, x0, x1), (full_h, full_w) = crop["props"]["box"], crop["props"]["full_hw"]
             mask = torch.zeros((full_h, full_w), dtype=torch.uint8, device=device)
             mask[y0:y1, x0:x1] = (logits.argmax(dim=0)[0] > 0).to(torch.uint8)
@@ -236,6 +264,7 @@ def inference_precrop(
     canvas_size: tuple[int, int],
     predictor: nnUNetPredictor,
     batch_size: int = 1,
+    probability_threshold: float = 0.5,
 ) -> np.ndarray:
     """Infer each bank crop and stitch the masks onto the chip canvas.
 
@@ -246,9 +275,14 @@ def inference_precrop(
     canvas = np.zeros((height, width), dtype=np.uint8)
 
     if batch_size > 1:
-        pieces = predict_crop_masks_batched(predictor, precrops, batch_size)
+        pieces = predict_crop_masks_batched(
+            predictor, precrops, batch_size, probability_threshold=probability_threshold
+        )
     else:
-        pieces = [predict_crop_mask_gpu(predictor, crop) for crop in precrops]
+        pieces = [
+            predict_crop_mask_gpu(predictor, crop, probability_threshold=probability_threshold)
+            for crop in precrops
+        ]
 
     for crop, piece, (xa, ya, xb, yb) in zip(precrops, pieces, rectangles):
         target_h, target_w = yb - ya, xb - xa
@@ -260,6 +294,23 @@ def inference_precrop(
         np.maximum(canvas[ya:yb, xa:xb], piece, out=canvas[ya:yb, xa:xb])
 
     return canvas
+
+
+def _warn_trainer_fallback(trainer_name: str, exc: BaseException) -> None:
+    # Broad on purpose: the lookup imports EVERY module under
+    # nnunetv2/training/nnUNetTrainer to scan for the class, so an
+    # unrelated sibling can abort it. primus_trainers.py, for one, pulls
+    # in timm -> torchvision, which raises if torchvision's build does
+    # not match torch. Log the real exception so an environment fault is
+    # diagnosable rather than silently reported as a missing trainer.
+    logger.warning(
+        "trainer lookup for %r failed (%s: %s); falling back to "
+        "nnUNetTrainer. The trainer only affects "
+        "build_network_architecture, which the checkpoint's trainer does "
+        "not override, so the network is unchanged. Set nnUNet_extTrainer "
+        "to the trainer source if you need the real class.",
+        trainer_name, type(exc).__name__, exc,
+    )
 
 
 def _install_trainer_fallback() -> None:
@@ -283,32 +334,44 @@ def _install_trainer_fallback() -> None:
     import nnunetv2.inference.predict_from_raw_data as _pfrd
     from nnunetv2.training.nnUNetTrainer.nnUNetTrainer import nnUNetTrainer
 
-    original = _pfrd.recursive_find_trainer_class_by_name
+    # Older nnU-Net exposed recursive_find_trainer_class_by_name. Current nnU-Net
+    # calls recursive_find_python_class and raises if that returns None.
+    if hasattr(_pfrd, "recursive_find_trainer_class_by_name"):
+        original = _pfrd.recursive_find_trainer_class_by_name
+        if getattr(original, "_wirebond_fallback", False):
+            return
+
+        def find_trainer_class(trainer_name: str, *args, **kwargs):
+            try:
+                return original(trainer_name, *args, **kwargs)
+            except Exception as exc:
+                _warn_trainer_fallback(trainer_name, exc)
+                return nnUNetTrainer
+
+        find_trainer_class._wirebond_fallback = True
+        _pfrd.recursive_find_trainer_class_by_name = find_trainer_class
+        return
+
+    original = _pfrd.recursive_find_python_class
     if getattr(original, "_wirebond_fallback", False):
         return
 
-    def find_trainer_class(trainer_name: str, *args, **kwargs):
+    def find_python_class(folder, class_name, current_module, *args, **kwargs):
+        trainer_lookup = "nnUNetTrainer" in str(current_module)
         try:
-            return original(trainer_name, *args, **kwargs)
+            found = original(folder, class_name, current_module, *args, **kwargs)
         except Exception as exc:
-            # Broad on purpose: the lookup imports EVERY module under
-            # nnunetv2/training/nnUNetTrainer to scan for the class, so an
-            # unrelated sibling can abort it. primus_trainers.py, for one, pulls
-            # in timm -> torchvision, which raises if torchvision's build does
-            # not match torch. Log the real exception so an environment fault is
-            # diagnosable rather than silently reported as a missing trainer.
-            logger.warning(
-                "trainer lookup for %r failed (%s: %s); falling back to "
-                "nnUNetTrainer. The trainer only affects "
-                "build_network_architecture, which the checkpoint's trainer does "
-                "not override, so the network is unchanged. Set nnUNet_extTrainer "
-                "to the trainer source if you need the real class.",
-                trainer_name, type(exc).__name__, exc,
-            )
+            if not trainer_lookup:
+                raise
+            _warn_trainer_fallback(class_name, exc)
             return nnUNetTrainer
+        if found is None and trainer_lookup:
+            _warn_trainer_fallback(class_name, RuntimeError("trainer class was not found"))
+            return nnUNetTrainer
+        return found
 
-    find_trainer_class._wirebond_fallback = True
-    _pfrd.recursive_find_trainer_class_by_name = find_trainer_class
+    find_python_class._wirebond_fallback = True
+    _pfrd.recursive_find_python_class = find_python_class
 
 
 def make_predictor(

@@ -62,6 +62,7 @@ class SegmentationPluginInference:
             )
         self.queue = deque(maxlen=10)
         self.predictor = None
+        self.small_predictor = None
         self.last_annotations: dict | None = None
 
     @property
@@ -70,40 +71,61 @@ class SegmentationPluginInference:
         return int(self.config.get("batch_size", 1))
 
     @property
+    def probability_threshold(self) -> float:
+        """Keep a pixel where P(wire) exceeds this. 0.5 matches nnU-Net argmax."""
+        return float(self.config.get("probability_threshold", 0.5))
+
+    @property
     def model_dir(self) -> Path:
         """Trained-model folder. WIREBOND_MODEL_DIR wins; relative paths are cwd-relative."""
         return Path(os.environ.get("WIREBOND_MODEL_DIR", self.config.model_dir)).expanduser()
 
-    def model_init(self) -> None:
-        """Load the predictor and warm the sliding window (first call is 2-8s otherwise).
-
-        Safe to call again to reload: the previous predictor is released first, so
-        two copies of the weights are never resident at once.
-        """
-        if self.predictor is not None:
-            self.model_stop()
-        self.predictor = make_predictor(
-            self.model_dir,
-            self.config.checkpoint,
+    def _make(self, model_dir: Path, checkpoint: str) -> object:
+        return make_predictor(
+            model_dir,
+            checkpoint,
             tile_step_size=self.config.tile_step_size,
             use_mirroring=self.config.use_mirroring,
             use_gaussian=self.config.use_gaussian,
             use_compile=self.config.use_compile,
         )
-        patch = tuple(self.predictor.configuration_manager.patch_size)
-       
-        # model warmup
+
+    def _warm(self, predictor) -> None:
+        patch = tuple(predictor.configuration_manager.patch_size)
         for size in ((patch[1] // 2, patch[0] * 2), (patch[1] * 3, patch[0])):
             blank = Image.new("RGB", size, (128, 128, 128))
             inference_precrop(
-                [blank], [(0, 0, *size)], size, self.predictor, batch_size=self.batch_size
+                [blank], [(0, 0, *size)], size, predictor,
+                batch_size=self.batch_size,
+                probability_threshold=self.probability_threshold,
             )
+
+    def model_init(self) -> None:
+        """Load the predictor and warm the sliding window (first call is 2-8s otherwise).
+
+        Safe to call again to reload: the previous predictor is released first, so
+        two copies of the weights are never resident at once. When the config names
+        a small-die model, that predictor is loaded beside the large-die one.
+        """
+        if self.predictor is not None or self.small_predictor is not None:
+            self.model_stop()
+        self.predictor = self._make(self.model_dir, self.config.checkpoint)
+        self._warm(self.predictor)
+        small_dir = self.config.get("small_model_dir")
+        if small_dir:
+            self.small_predictor = self._make(
+                Path(small_dir).expanduser(),
+                self.config.get("small_checkpoint", "checkpoint_final.pth"),
+            )
+            self._warm(self.small_predictor)
+            logger.info("small-die model %s", small_dir)
         torch.cuda.synchronize()
 
     def model_stop(self) -> None:
-        if self.predictor is None:
+        if self.predictor is None and self.small_predictor is None:
             return
         self.predictor = None
+        self.small_predictor = None
         gc.collect()
         if torch.cuda.is_available():
             torch.cuda.synchronize()
@@ -129,23 +151,41 @@ class SegmentationPluginInference:
         cv2.imwrite(str(out), overlay, [int(cv2.IMWRITE_JPEG_QUALITY), 90])
         return out
 
+    def _predictor_for(self, region_name: str):
+        small_regions = set(self.config.get("small_regions", []) or [])
+        if region_name in small_regions and self.small_predictor is not None:
+            return self.small_predictor
+        return self.predictor
+
     def segment(self, proposal) -> np.ndarray:
-        crops, boxes = [], []
+        groups: dict[int, tuple] = {}
         for name, (box, crop) in proposal.regions.items():
             if crop.size == 0:
                 logger.warning("skipping empty region %r", name)
                 continue
+            predictor = self._predictor_for(name)
+            _predictor, crops, boxes = groups.setdefault(id(predictor), (predictor, [], []))
             x, y, bw, bh = box
             crops.append(Image.fromarray(cv2.cvtColor(crop, cv2.COLOR_BGR2RGB)))
             boxes.append((x, y, x + bw, y + bh))
-        if not crops:
+            logger.info(
+                "region %s -> %s",
+                name,
+                "small die" if predictor is self.small_predictor else "large die",
+            )
+        if not groups:
             raise RuntimeError("no usable wire-bank regions to segment")
-        
+
         chip_h, chip_w = proposal.image.shape[:2]
-        results = inference_precrop(
-            crops, boxes, (chip_w, chip_h), self.predictor, batch_size=self.batch_size
-        )
-        return results
+        canvas = np.zeros((chip_h, chip_w), dtype=np.uint8)
+        for predictor, crops, boxes in groups.values():
+            piece = inference_precrop(
+                crops, boxes, (chip_w, chip_h), predictor,
+                batch_size=self.batch_size,
+                probability_threshold=self.probability_threshold,
+            )
+            np.maximum(canvas, piece, out=canvas)
+        return canvas
 
     def run(
         self,

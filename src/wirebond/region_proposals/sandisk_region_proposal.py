@@ -73,6 +73,8 @@ class SanDiskRegionProposal(RegionProposal):
         # Search only a column window of the photo; shift boxes back by x0 below.
         x0 = cfg.crop_start_x
         image = image[:, x0:cfg.crop_end_x]
+        if image.size == 0 or image.ndim != 3 or image.shape[2] < 3:
+            return {}
         channel_max = cv2.max(cv2.max(image[..., 0], image[..., 1]), image[..., 2])
         _, binary = cv2.threshold(channel_max, cfg.threshold, 255, cv2.THRESH_BINARY)
         binary = cv2.dilate(binary, np.ones(cfg.kernel_size, np.uint8))
