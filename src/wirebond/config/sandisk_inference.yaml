@@ -1,10 +1,14 @@
 # U-Net wire-bond segmentation inference.
-model_dir: /home/ubuntu/jeremy/nnunet/nnUNet_results/Dataset537_SandiskCropIntersect/nnUNetTrainer_500ep_optuna_best_cldice_snapshots__nnUNetResEncUNetPlans__2d
-checkpoint: checkpoint_best.pth
+# Large dies (crop1/crop2) use the 30-epoch model trained on every die. That is
+# the run that opens wire 7. Small dies (crop3/crop4) use the Dataset537 weights.
+model_dir: /home/ubuntu/jeremy/nnunet/nnUNet_results/Dataset542_SandiskBreakData/nnUNetTrainer_30ep_gap_nocldice__nnUNetResEncUNetPlans__2d
+checkpoint: checkpoint_final.pth
+small_model_dir: /home/ubuntu/jeremy/nnunet/nnUNet_results/Dataset537_SandiskCropIntersect/nnUNetTrainer_500ep_optuna_best_cldice_snapshots__nnUNetResEncUNetPlans__2d
+small_checkpoint: checkpoint_best.pth
+small_regions: [crop3, crop4]
 
 # The region proposal finds four regions: right-edge strips of the two large dies
 # (crop1/crop2) and the two small controller dies with their wire rings (crop3/crop4).
-# Dataset533 was trained on exactly these crops.
 save_regions: true
 tile_step_size: 0.5
 use_gaussian: true
@@ -12,6 +16,10 @@ use_mirroring: false
 use_compile: false
 # Sliding-window patches per forward pass; 1 = stock nnU-Net (one patch at a time).
 batch_size: 8
+# Keep a pixel when P(wire) exceeds this. 0.5 is the nnU-Net argmax.
+probability_threshold: 0.5
 
+crop_start_x: 1500
+crop_end_x: 6900
 output_dir: outputs/sandisk_inference
 region_output_dir: outputs/region_proposal

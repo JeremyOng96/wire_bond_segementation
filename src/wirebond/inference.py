@@ -15,7 +15,8 @@ from pathlib import Path
 from wirebond import DEFAULT_CONFIG_DIR
 from wirebond.annotations import annotate
 from wirebond.region_proposals.region_proposal import Proposal
-from wirebond.region_proposals.sandisk_region_proposal import SanDiskRegionProposal
+from wirebond.region_proposals.sandisk_region_proposal import (
+    SanDiskRegionProposal, SandiskRegionProposalConfig)
 from wirebond.region_proposals.osram_region_proposal import OsramRegionProposal
 from wirebond.utils import (
     inference_precrop, make_predictor)
@@ -52,11 +53,16 @@ class SegmentationPluginInference:
             )
         else:
             self.proposal = SanDiskRegionProposal(
+                config=SandiskRegionProposalConfig(
+                    crop_start_x=int(self.config.get("crop_start_x", 0)),
+                    crop_end_x=self.config.get("crop_end_x", None),
+                ),
                 output_dir=region_output_dir,
                 save_intermediates=save_regions,
             )
         self.queue = deque(maxlen=10)
         self.predictor = None
+        self.small_predictor = None
         self.last_annotations: dict | None = None
 
     @property
@@ -65,40 +71,61 @@ class SegmentationPluginInference:
         return int(self.config.get("batch_size", 1))
 
     @property
+    def probability_threshold(self) -> float:
+        """Keep a pixel where P(wire) exceeds this. 0.5 matches nnU-Net argmax."""
+        return float(self.config.get("probability_threshold", 0.5))
+
+    @property
     def model_dir(self) -> Path:
         """Trained-model folder. WIREBOND_MODEL_DIR wins; relative paths are cwd-relative."""
         return Path(os.environ.get("WIREBOND_MODEL_DIR", self.config.model_dir)).expanduser()
 
-    def model_init(self) -> None:
-        """Load the predictor and warm the sliding window (first call is 2-8s otherwise).
-
-        Safe to call again to reload: the previous predictor is released first, so
-        two copies of the weights are never resident at once.
-        """
-        if self.predictor is not None:
-            self.model_stop()
-        self.predictor = make_predictor(
-            self.model_dir,
-            self.config.checkpoint,
+    def _make(self, model_dir: Path, checkpoint: str) -> object:
+        return make_predictor(
+            model_dir,
+            checkpoint,
             tile_step_size=self.config.tile_step_size,
             use_mirroring=self.config.use_mirroring,
             use_gaussian=self.config.use_gaussian,
             use_compile=self.config.use_compile,
         )
-        patch = tuple(self.predictor.configuration_manager.patch_size)
-       
-        # model warmup
+
+    def _warm(self, predictor) -> None:
+        patch = tuple(predictor.configuration_manager.patch_size)
         for size in ((patch[1] // 2, patch[0] * 2), (patch[1] * 3, patch[0])):
             blank = Image.new("RGB", size, (128, 128, 128))
             inference_precrop(
-                [blank], [(0, 0, *size)], size, self.predictor, batch_size=self.batch_size
+                [blank], [(0, 0, *size)], size, predictor,
+                batch_size=self.batch_size,
+                probability_threshold=self.probability_threshold,
             )
+
+    def model_init(self) -> None:
+        """Load the predictor and warm the sliding window (first call is 2-8s otherwise).
+
+        Safe to call again to reload: the previous predictor is released first, so
+        two copies of the weights are never resident at once. When the config names
+        a small-die model, that predictor is loaded beside the large-die one.
+        """
+        if self.predictor is not None or self.small_predictor is not None:
+            self.model_stop()
+        self.predictor = self._make(self.model_dir, self.config.checkpoint)
+        self._warm(self.predictor)
+        small_dir = self.config.get("small_model_dir")
+        if small_dir:
+            self.small_predictor = self._make(
+                Path(small_dir).expanduser(),
+                self.config.get("small_checkpoint", "checkpoint_final.pth"),
+            )
+            self._warm(self.small_predictor)
+            logger.info("small-die model %s", small_dir)
         torch.cuda.synchronize()
 
     def model_stop(self) -> None:
-        if self.predictor is None:
+        if self.predictor is None and self.small_predictor is None:
             return
         self.predictor = None
+        self.small_predictor = None
         gc.collect()
         if torch.cuda.is_available():
             torch.cuda.synchronize()
@@ -124,23 +151,41 @@ class SegmentationPluginInference:
         cv2.imwrite(str(out), overlay, [int(cv2.IMWRITE_JPEG_QUALITY), 90])
         return out
 
+    def _predictor_for(self, region_name: str):
+        small_regions = set(self.config.get("small_regions", []) or [])
+        if region_name in small_regions and self.small_predictor is not None:
+            return self.small_predictor
+        return self.predictor
+
     def segment(self, proposal) -> np.ndarray:
-        crops, boxes = [], []
+        groups: dict[int, tuple] = {}
         for name, (box, crop) in proposal.regions.items():
             if crop.size == 0:
                 logger.warning("skipping empty region %r", name)
                 continue
+            predictor = self._predictor_for(name)
+            _predictor, crops, boxes = groups.setdefault(id(predictor), (predictor, [], []))
             x, y, bw, bh = box
             crops.append(Image.fromarray(cv2.cvtColor(crop, cv2.COLOR_BGR2RGB)))
             boxes.append((x, y, x + bw, y + bh))
-        if not crops:
+            logger.info(
+                "region %s -> %s",
+                name,
+                "small die" if predictor is self.small_predictor else "large die",
+            )
+        if not groups:
             raise RuntimeError("no usable wire-bank regions to segment")
-        
+
         chip_h, chip_w = proposal.image.shape[:2]
-        results = inference_precrop(
-            crops, boxes, (chip_w, chip_h), self.predictor, batch_size=self.batch_size
-        )
-        return results
+        canvas = np.zeros((chip_h, chip_w), dtype=np.uint8)
+        for predictor, crops, boxes in groups.values():
+            piece = inference_precrop(
+                crops, boxes, (chip_w, chip_h), predictor,
+                batch_size=self.batch_size,
+                probability_threshold=self.probability_threshold,
+            )
+            np.maximum(canvas, piece, out=canvas)
+        return canvas
 
     def run(
         self,
@@ -202,6 +247,28 @@ class SegmentationPluginInference:
             )
         return full_mask
 
+    @staticmethod
+    def _mask_regions(proposal: Proposal) -> list[tuple[int, int, int, int]]:
+        """Full-frame xyxy boxes that hold every segmented pixel.
+
+        Region boxes are in chip-crop coordinates; the chip mask is resized onto
+        ``proposal.bbox`` with nearest-neighbour, so each mapped box is padded by
+        a couple of source pixels to cover rounding. ``annotate`` checks the
+        boxes really hold the whole mask and falls back to the full frame if not.
+        """
+        cx, cy, _, _ = proposal.bbox
+        sx, sy = getattr(proposal, "scale_to_full", (1.0, 1.0))
+        pad_x, pad_y = int(np.ceil(sx)) + 1, int(np.ceil(sy)) + 1
+        return [
+            (
+                int(np.floor(cx + rx * sx)) - pad_x,
+                int(np.floor(cy + ry * sy)) - pad_y,
+                int(np.ceil(cx + (rx + rw) * sx)) + pad_x,
+                int(np.ceil(cy + (ry + rh) * sy)) + pad_y,
+            )
+            for (rx, ry, rw, rh), _crop in proposal.regions.values()
+        ]
+
     def annotate(
         self,
         full_mask: np.ndarray,
@@ -217,6 +284,7 @@ class SegmentationPluginInference:
         record = annotate(
             full_mask, image=str(image) if image is not None else None,
             min_area=min_area,
+            regions=self._mask_regions(proposal) if proposal is not None else None,
         )
         if proposal is not None:
             cx, cy, cx2, cy2 = proposal.bbox

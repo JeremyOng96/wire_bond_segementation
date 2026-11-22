@@ -89,7 +89,11 @@ def _counts_from_flat_runs(starts: np.ndarray, lengths: np.ndarray, total: int) 
 
 
 def _rle_encode_component(
-    labels: np.ndarray, label: int, bbox: tuple[int, int, int, int]
+    labels: np.ndarray,
+    label: int,
+    bbox: tuple[int, int, int, int],
+    frame: tuple[int, int] | None = None,
+    offset: tuple[int, int] = (0, 0),
 ) -> dict:
     """Full-image RLE for one connected component, working only inside its bbox.
 
@@ -99,15 +103,16 @@ def _rle_encode_component(
     the runs are found there and then shifted into full-image flat coordinates --
     the emitted RLE is byte-identical to the whole-frame encoding.
     """
-    h, w = labels.shape
+    h, w = frame if frame is not None else labels.shape
     x0, y0, x1, y1 = bbox
     sub = labels[y0:y1, x0:x1] == label
     sub_h = y1 - y0
+    ox, oy = offset  # where ``labels`` sits in the full frame
 
     # Column-major positions inside the sub-array -> (row, col) -> full-image flat.
     sub_flat = np.flatnonzero(sub.ravel(order="F"))
     cols, rows = np.divmod(sub_flat, sub_h)
-    flat = (cols + x0) * h + (rows + y0)
+    flat = (cols + x0 + ox) * h + (rows + y0 + oy)
 
     # flat is already sorted ascending (column-major within a column-major crop).
     breaks = np.flatnonzero(np.diff(flat) != 1)
@@ -168,20 +173,167 @@ def instance_annotations(
     return out
 
 
+
+def _merge_rects(
+    rects: list[tuple[int, int, int, int]], width: int, height: int
+) -> list[tuple[int, int, int, int]]:
+    """Disjoint xyxy boxes covering ``rects``, merged wherever pixels could touch.
+
+    Each rect is grown by 1 px first, so two rects whose pixels are 8-connected
+    neighbours always end up in the same box and no wire is split between boxes.
+    Merging repeats until no two boxes overlap.
+    """
+    boxes = []
+    for x0, y0, x1, y1 in rects:
+        x0, y0 = max(int(x0) - 1, 0), max(int(y0) - 1, 0)
+        x1, y1 = min(int(x1) + 1, width), min(int(y1) + 1, height)
+        if x1 > x0 and y1 > y0:
+            boxes.append([x0, y0, x1, y1])
+    merged = True
+    while merged:
+        merged = False
+        for i in range(len(boxes)):
+            for j in range(i + 1, len(boxes)):
+                a, b = boxes[i], boxes[j]
+                if a[0] < b[2] and b[0] < a[2] and a[1] < b[3] and b[1] < a[3]:
+                    boxes[i] = [min(a[0], b[0]), min(a[1], b[1]), max(a[2], b[2]), max(a[3], b[3])]
+                    del boxes[j]
+                    merged = True
+                    break
+            if merged:
+                break
+    return [tuple(b) for b in boxes]
+
+
+def _annotate_in_regions(
+    binary: np.ndarray,
+    boxes: list[tuple[int, int, int, int]],
+    min_area: int,
+    instances: bool,
+    instance_rle: bool,
+) -> dict:
+    """The mask-wide and per-instance fields of :func:`annotate`, computed only
+    inside ``boxes`` (disjoint, from :func:`_merge_rects`).
+
+    Output is identical to the full-frame path when every foreground pixel lies
+    in a box; :func:`annotate` checks that before calling this.
+    """
+    import cv2
+
+    h, w = binary.shape
+    flats, area = [], 0
+    x_min = y_min = None
+    x_max = y_max = 0
+    found = []  # (first pixel in raster order, entry) for every instance
+    for bx0, by0, bx1, by1 in boxes:
+        sub = binary[by0:by1, bx0:bx1]
+        sub_h = by1 - by0
+        nz = np.flatnonzero(sub.ravel(order="F"))
+        if nz.size == 0:
+            continue
+        cols, rows = np.divmod(nz, sub_h)
+        flats.append((cols + bx0) * h + (rows + by0))
+        area += int(nz.size)
+        x_min = int(cols.min()) + bx0 if x_min is None else min(x_min, int(cols.min()) + bx0)
+        x_max = max(x_max, int(cols.max()) + bx0 + 1)
+        r0, r1 = int(rows.min()) + by0, int(rows.max()) + by0 + 1
+        y_min = r0 if y_min is None else min(y_min, r0)
+        y_max = max(y_max, r1)
+
+        if not instances:
+            continue
+        count, labels, stats, centroids = cv2.connectedComponentsWithStats(
+            sub.astype(np.uint8), connectivity=8
+        )
+        for label in range(1, count):
+            x, y, cw, ch, comp_area = stats[label]
+            # OpenCV numbers components by the first 2x2 block (in block-raster
+            # order, full-frame grid) that contains them. Find that block here.
+            block_row = (y + by0) // 2
+            r0 = max(block_row * 2 - by0, 0)
+            in_rows = (labels[r0:block_row * 2 - by0 + 2, x:x + cw] == label).any(axis=0)
+            block_col = (int(np.flatnonzero(in_rows)[0]) + x + bx0) // 2
+            entry = {
+                "bbox_xyxy": [int(x + bx0), int(y + by0), int(x + cw + bx0), int(y + ch + by0)],
+                "area": int(comp_area),
+                "centroid_xy": [round(float(centroids[label][0]) + bx0, 2),
+                                round(float(centroids[label][1]) + by0, 2)],
+            }
+            if comp_area >= min_area and instance_rle:
+                entry["segmentation"] = _rle_encode_component(
+                    labels, label, (x, y, x + cw, y + ch), frame=(h, w), offset=(bx0, by0)
+                )
+            found.append(((block_row, block_col), entry))
+
+    if flats:
+        flat = np.sort(np.concatenate(flats))
+        breaks = np.flatnonzero(np.diff(flat) != 1)
+        starts = np.concatenate(([flat[0]], flat[breaks + 1]))
+        ends = np.concatenate((flat[breaks], [flat[-1]]))
+        counts = _counts_from_flat_runs(starts, ends - starts + 1, h * w)
+        box = [x_min, y_min, x_max, y_max]
+    else:
+        counts = [h * w] if h * w else []
+        box = None
+
+    out = {"area": area, "bbox_xyxy": box, "segmentation": {"size": [h, w], "counts": counts}}
+    if instances:
+        # Number in the same order as a full-frame connectedComponents call so
+        # ids match.
+        found.sort(key=lambda f: f[0])
+        inst = []
+        for label, (_, entry) in enumerate(found, start=1):
+            if entry["area"] < min_area:
+                continue
+            inst.append({"id": label, **entry})
+        inst.sort(key=lambda e: e["area"], reverse=True)
+        out["instances"] = inst
+    return out
+
+
 def annotate(
     mask: np.ndarray,
     image: str | None = None,
     min_area: int = 0,
     instances: bool = True,
     instance_rle: bool = True,
+    regions: list[tuple[int, int, int, int]] | None = None,
 ) -> dict:
     """Full annotation record for a full-frame mask, in original-image coordinates.
 
     The top-level ``segmentation``/``bbox_xyxy`` describe every wire pixel at
     once; ``instances`` splits the same mask into connected components.
+
+    ``regions`` (xyxy boxes, max exclusive) says where the mask can be non-zero,
+    e.g. the crops that were segmented. The work is then done only inside them,
+    which is much faster on a mostly empty full-size mask. The result is the
+    same; if any foreground pixel lies outside the regions, the full frame is
+    used instead.
     """
+    import cv2
+
     binary = np.asarray(mask).astype(bool)
     h, w = binary.shape
+    if regions:
+        boxes = _merge_rects(regions, w, h)
+        view = binary.view(np.uint8)
+        inside = sum(cv2.countNonZero(view[y0:y1, x0:x1]) for x0, y0, x1, y1 in boxes)
+        if inside == cv2.countNonZero(view):
+            fast = _annotate_in_regions(binary, boxes, min_area, instances, instance_rle)
+            record = {
+                "image": image,
+                "image_size": {"width": int(w), "height": int(h)},
+                "coordinate_frame": "original_image",
+                "bbox_format": "xyxy_max_exclusive",
+                "rle_format": "coco_uncompressed_column_major",
+                "area": fast["area"],
+                "bbox_xyxy": fast["bbox_xyxy"],
+                "segmentation": fast["segmentation"],
+            }
+            if instances:
+                record["instances"] = fast["instances"]
+                record["num_instances"] = len(record["instances"])
+            return record
     record = {
         "image": image,
         "image_size": {"width": int(w), "height": int(h)},
