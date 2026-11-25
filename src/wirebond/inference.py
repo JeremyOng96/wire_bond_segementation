@@ -364,6 +364,10 @@ def main(
     min_area: int = typer.Option(
         0, "--min-area", help="Drop instances smaller than this many pixels"
     ),
+    profiler: bool = typer.Option(
+        True, "--profiler/--no-profiler",
+        help="Record a PyTorch profiler trace under output_dir/trace. Off is faster.",
+    ),
 ) -> None:
     logging.basicConfig(
         level=getattr(logging, log_level.upper(), logging.INFO),
@@ -372,15 +376,23 @@ def main(
 
     plugin = SegmentationPluginInference(config_path, config_name)
     plugin.model_init()
+
+    def infer() -> None:
+        plugin.run(
+            image_path,
+            write_annotations=annotations,
+            min_area=min_area,
+            mask_overlay=mask_overlay,
+        )
+
+    if not profiler:
+        infer()
+        return
+
     activities = [ProfilerActivity.CPU, ProfilerActivity.CUDA]
     with profile(activities=activities, profile_memory=True) as prof:
         with record_function("model_inference"):
-            plugin.run(
-                image_path,
-                write_annotations=annotations,
-                min_area=min_area,
-                mask_overlay=mask_overlay,
-            )
+            infer()
 
     for sort_by in ("cpu_memory_usage", "cuda_memory_usage"):
         table = prof.key_averages().table(sort_by=sort_by, row_limit=10)
