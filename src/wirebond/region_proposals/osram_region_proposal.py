@@ -24,6 +24,7 @@ PAD_LR = (76, 28)
 PAD_UD = (128, 78)
 OUTER = (42, 48)
 WIDTH_PAD = 0.02
+MIRROR_TOLERANCE = 64
 
 
 def otsu_mask(image_bgr: np.ndarray, close_kernel: int, threshold_offset: int = 0) -> np.ndarray:
@@ -74,6 +75,7 @@ class OsramRegionProposal(RegionProposal):
         pad_ud: tuple[int, int] = PAD_UD,
         outer: tuple[int, int] = OUTER,
         width_pad: float = WIDTH_PAD,
+        mirror_tolerance: int = MIRROR_TOLERANCE,
     ) -> None:
         self.save_intermediates = save_intermediates
         self.output_dir = Path(output_dir) if output_dir else DEFAULT_OUTPUT_DIR
@@ -83,6 +85,7 @@ class OsramRegionProposal(RegionProposal):
         self.pad_ud = tuple(pad_ud)
         self.outer = tuple(outer)
         self.width_pad = width_pad
+        self.mirror_tolerance = mirror_tolerance
         if save_intermediates:
             self.output_dir.mkdir(parents=True, exist_ok=True)
 
@@ -93,7 +96,7 @@ class OsramRegionProposal(RegionProposal):
         return save_image(self.output_dir / name, image)
 
     def chip_detection(
-        self, image_path: str | Path
+        self, image: np.ndarray
     ) -> tuple[np.ndarray, tuple[int, int, int, int]] | None:
         """Crop one Snap2 to the die.
 
@@ -104,20 +107,26 @@ class OsramRegionProposal(RegionProposal):
         full-snap coordinates -- needed to place a chip-frame mask back on the
         full snap -- or None if the die is missing or too small.
         """
-        image = cv2.imread(str(image_path))
-        if image is None:
-            raise FileNotFoundError(f"cannot read image: {image_path}")
-
         h_orig, w_orig = image.shape[:2]
-        logger.info("read snap, size %dx%d", w_orig, h_orig)
-
-        x_min, y_min, x_max, y_max = green_die_bbox(image)
+        bbox = green_die_bbox(image)
+        x_min, y_min, x_max, y_max = bbox
         if (x_max - x_min) * (y_max - y_min) < (w_orig * h_orig * 0.1):
             logger.warning("green die is too small to be the package")
             return None
+        return self.crop_die(image, bbox), bbox
 
+    def crop_die(
+        self, image: np.ndarray, bbox: tuple[int, int, int, int], scale: float | None = None
+    ) -> np.ndarray:
+        """Cut the snap to ``bbox`` and shrink it so the long side is ``max_side``.
+
+        Pass ``scale`` to resize by that factor instead, keeping the pixel size of
+        an earlier crop.
+        """
+        x_min, y_min, x_max, y_max = bbox
         crop = image[y_min:y_max, x_min:x_max]
-        scale = min(1.0, self.max_side / max(crop.shape[:2]))
+        if scale is None:
+            scale = min(1.0, self.max_side / max(crop.shape[:2]))
         if scale < 1.0:
             size = (round(crop.shape[1] * scale), round(crop.shape[0] * scale))
             crop = cv2.resize(crop, size, interpolation=cv2.INTER_AREA)
@@ -128,7 +137,41 @@ class OsramRegionProposal(RegionProposal):
             x_min, x_max, y_min, y_max,
             crop.shape[1], crop.shape[0],
         )
-        return crop, (x_min, y_min, x_max, y_max)
+        return crop
+
+    def centre_die_on_emitter(
+        self,
+        image: np.ndarray,
+        bbox: tuple[int, int, int, int],
+        crop: np.ndarray,
+        emitter: Rect,
+    ) -> tuple[int, int, int, int] | None:
+        """Widen the die box so the emitter sits in its horizontal middle.
+
+        The left and right banks end a fixed margin inside the die box. On some
+        photos the green threshold stops short on one side of the package, which
+        cuts that side's outer bonds out of its bank. The emitter is centred on
+        the package, so the short side is extended to match the long one.
+
+        Returns the widened box, or None when both sides already agree within
+        ``mirror_tolerance`` full-snap pixels.
+        """
+        x_min, y_min, x_max, y_max = bbox
+        ex, _, ew, _ = emitter
+        centre = x_min + (ex + ew / 2) * (x_max - x_min) / crop.shape[1]
+        left, right = centre - x_min, x_max - centre
+        if abs(left - right) <= self.mirror_tolerance:
+            return None
+        half = max(left, right)
+        widened = (
+            max(0, round(centre - half)), y_min,
+            min(image.shape[1], round(centre + half)), y_max,
+        )
+        logger.info(
+            "die off-centre on the emitter (left %.0f, right %.0f px); widened x:%d-%d -> x:%d-%d",
+            left, right, x_min, x_max, widened[0], widened[2],
+        )
+        return widened
 
     def emitter_detection(self, chip_green: np.ndarray) -> Rect | None:
         """Find the central emitter using area, aspect ratio and solidity.
@@ -242,7 +285,12 @@ class OsramRegionProposal(RegionProposal):
 
     def propose(self, image_path: Path) -> Proposal | None:
         """Chip crop, emitter and wire-bank regions for one Snap2."""
-        chip = self.chip_detection(image_path)
+        image = cv2.imread(str(image_path))
+        if image is None:
+            raise FileNotFoundError(f"cannot read image: {image_path}")
+        logger.info("read snap, size %dx%d", image.shape[1], image.shape[0])
+
+        chip = self.chip_detection(image)
         if chip is None:
             return None
         crop, chip_bbox = chip
@@ -251,6 +299,16 @@ class OsramRegionProposal(RegionProposal):
         if emitter is None:
             logger.error("emitter detection failed; cannot derive wire regions")
             return None
+
+        widened = self.centre_die_on_emitter(image, chip_bbox, crop, emitter)
+        if widened is not None:
+            # Keep the pixel size the banks were calibrated at, and move the
+            # emitter already found rather than detecting it again.
+            scale = crop.shape[1] / (chip_bbox[2] - chip_bbox[0])
+            ex, ey, ew, eh = emitter
+            emitter = (round(ex + (chip_bbox[0] - widened[0]) * scale), ey, ew, eh)
+            chip_bbox = widened
+            crop = self.crop_die(image, chip_bbox, scale)
 
         full_h, full_w = crop.shape[:2]
         die_w, die_h = chip_bbox[2] - chip_bbox[0], chip_bbox[3] - chip_bbox[1]

@@ -21,3 +21,6 @@ pad_lr: [76, 28]
 pad_ud: [128, 78]
 outer: [42, 48]
 width_pad: 0.02
+# Widen the die box when the emitter is off its horizontal centre by more than
+# this many full-snap pixels.
+mirror_tolerance: 64

@@ -50,6 +50,7 @@ class SegmentationPluginInference:
                 pad_ud=tuple(self.config.pad_ud),
                 outer=tuple(self.config.outer),
                 width_pad=self.config.width_pad,
+                mirror_tolerance=self.config.get("mirror_tolerance", 64),
             )
         else:
             self.proposal = SanDiskRegionProposal(
